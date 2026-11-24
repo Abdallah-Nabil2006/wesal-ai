@@ -1,5 +1,8 @@
 import glob
+import json
 import os
+from datetime import datetime
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from src.models.static_classifier import StaticSignClassifier
@@ -27,7 +30,6 @@ def load_dataset(data_dir: str = os.path.join("data", "letters")):
     if not X_list:
         raise ValueError("لا توجد بيانات CSV كافية للتدريب داخل data/letters!")
 
-    import numpy as np
     X = np.vstack(X_list)
     y = np.array(y_list)
     return X, y
@@ -50,11 +52,13 @@ if __name__ == "__main__":
     best_model = None
     best_acc = -1.0
     best_name = ""
+    results_summary = {}
 
-    for m_type in ["svm", "rf"]:
-        clf = StaticSignClassifier(model_type=m_type)
-        clf.train(X_train, y_train)
+    for m_type in ["rf", "svm"]:
+        clf = StaticSignClassifier(model_type=m_type, random_state=42)
+        clf.train(X_train, y_train, copies=1)
         acc = clf.evaluate(X_test, y_test)
+        results_summary[m_type] = round(float(acc), 4)
         if acc > best_acc:
             best_acc = acc
             best_model = clf
@@ -63,4 +67,20 @@ if __name__ == "__main__":
     os.makedirs("saved_models", exist_ok=True)
     save_path = os.path.join("saved_models", "letters_model.pkl")
     best_model.save(save_path)
+
+    summary_path = os.path.join("saved_models", "letters_model_summary.json")
+    summary_data = {
+        "timestamp": datetime.now().isoformat(),
+        "best_model": best_name.upper(),
+        "best_accuracy": round(float(best_acc), 4),
+        "comparison_accuracy": results_summary,
+        "num_classes": len(unique_classes),
+        "classes": [str(c) for c in unique_classes],
+        "total_samples": int(len(X)),
+        "model_file": save_path,
+    }
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary_data, f, ensure_ascii=False, indent=2)
+
     print(f"[تم الحفظ] الموديل الأفضل ({best_name.upper()}) بدقة {best_acc * 100:.2f}% في: {save_path}")
+    print(f"[سجل الطراز] تم حفظ ملخص التدريب في: {summary_path}")
