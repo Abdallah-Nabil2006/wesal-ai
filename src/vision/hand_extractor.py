@@ -1,5 +1,8 @@
 import os
+import socket
+import time
 import urllib.request
+import zipfile
 
 import cv2
 import mediapipe as mp
@@ -11,17 +14,51 @@ MODEL_URL = (
     "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
 
-MODEL_PATH = os.path.join("saved_models", "hand_landmarker.task")
+_PROJECT_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+MODEL_PATH = os.path.join(_PROJECT_ROOT, "saved_models", "hand_landmarker.task")
+DOWNLOAD_TIMEOUT = 30.0
+EXPECTED_MODEL_FILES = {
+    "hand_detector.tflite",
+    "hand_landmarks_detector.tflite",
+}
 
 
-def download_model():
-    """Download the MediaPipe hand model safely."""
+def is_valid_model_file(path: str) -> bool:
+    """Return True if path is a non-empty, structurally valid MediaPipe task archive."""
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return False
 
-    if os.path.isfile(MODEL_PATH) and os.path.getsize(MODEL_PATH) > 0:
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            if archive.testzip() is not None:
+                return False
+            infos = archive.infolist()
+            names = {info.filename for info in infos}
+            if not EXPECTED_MODEL_FILES.issubset(names):
+                return False
+            if any(
+                info.file_size <= 0
+                for info in infos
+                if info.filename in EXPECTED_MODEL_FILES
+            ):
+                return False
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+    return True
+
+
+def download_model(timeout: float = DOWNLOAD_TIMEOUT):
+    """Download the MediaPipe hand model safely with timeout and validation."""
+
+    if is_valid_model_file(MODEL_PATH):
         return
 
     model_dir = os.path.dirname(MODEL_PATH)
-    os.makedirs(model_dir, exist_ok=True)
+    if model_dir:
+        os.makedirs(model_dir, exist_ok=True)
 
     temp_path = MODEL_PATH + ".part"
 
@@ -31,10 +68,16 @@ def download_model():
 
         print("جاري تحميل نموذج اليد من MediaPipe...")
 
-        urllib.request.urlretrieve(MODEL_URL, temp_path)
+        with urllib.request.urlopen(MODEL_URL, timeout=timeout) as response:
+            with open(temp_path, "wb") as out_file:
+                while True:
+                    chunk = response.read(65536)
+                    if not chunk:
+                        break
+                    out_file.write(chunk)
 
-        if not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
-            raise RuntimeError("Downloaded model file is empty.")
+        if not is_valid_model_file(temp_path):
+            raise RuntimeError("Downloaded model file is empty or corrupted.")
 
         os.replace(temp_path, MODEL_PATH)
 
@@ -47,6 +90,12 @@ def download_model():
                 os.remove(temp_path)
         except OSError:
             pass
+
+        if isinstance(error, (TimeoutError, socket.timeout)):
+            raise RuntimeError(
+                "انتهت مهلة الاتصال أثناء تحميل نموذج اليد من MediaPipe.\n"
+                "تأكد من سرعة اتصال الإنترنت وحاول مرة أخرى."
+            ) from error
 
         raise RuntimeError(
             "تعذر تحميل نموذج اليد من MediaPipe.\n"
@@ -62,6 +111,9 @@ class HandExtractor:
         static_mode: bool = False,
         min_detection_confidence: float = 0.7
     ):
+        self._closed = False
+        self.static_mode = static_mode
+        self._last_timestamp_ms = -1
         self.use_legacy = hasattr(mp, "solutions")
 
         if self.use_legacy:
@@ -78,12 +130,23 @@ class HandExtractor:
             from mediapipe.tasks import python
             from mediapipe.tasks.python import vision
 
-            if not os.path.isfile(MODEL_PATH) or os.path.getsize(MODEL_PATH) == 0:
+            if not is_valid_model_file(MODEL_PATH):
                 download_model()
+
+            if not is_valid_model_file(MODEL_PATH):
+                raise RuntimeError(
+                    "ملف نموذج اليد غير صالح أو تالف ولا يمكن تحميله."
+                )
 
             try:
                 base_options = python.BaseOptions(
                     model_asset_path=MODEL_PATH
+                )
+
+                running_mode = (
+                    vision.RunningMode.IMAGE
+                    if self.static_mode
+                    else vision.RunningMode.VIDEO
                 )
 
                 options = vision.HandLandmarkerOptions(
@@ -91,7 +154,7 @@ class HandExtractor:
                     num_hands=1,
                     min_hand_detection_confidence=min_detection_confidence,
                     min_tracking_confidence=0.5,
-                    running_mode=vision.RunningMode.IMAGE,
+                    running_mode=running_mode,
                 )
 
                 self.detector = vision.HandLandmarker.create_from_options(
@@ -126,7 +189,13 @@ class HandExtractor:
                 data=rgb
             )
 
-            results = self.detector.detect(mp_image)
+            if self.static_mode:
+                results = self.detector.detect(mp_image)
+            else:
+                now_ms = time.monotonic_ns() // 1_000_000
+                timestamp_ms = max(now_ms, self._last_timestamp_ms + 1)
+                self._last_timestamp_ms = timestamp_ms
+                results = self.detector.detect_for_video(mp_image, timestamp_ms)
 
             if not results.hand_landmarks:
                 return None
@@ -149,10 +218,24 @@ class HandExtractor:
 
         return coords.flatten()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
     def close(self):
-        """Release MediaPipe resources."""
+        """Release MediaPipe resources safely."""
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
 
         if self.use_legacy:
-            self.hands.close()
+            hands = getattr(self, "hands", None)
+            if hands is not None:
+                hands.close()
         else:
-            self.detector.close()
+            detector = getattr(self, "detector", None)
+            if detector is not None:
+                detector.close()

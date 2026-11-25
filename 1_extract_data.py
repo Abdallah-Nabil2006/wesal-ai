@@ -56,44 +56,51 @@ def pick_video_file() -> str:
 
 
 def extract_to_csv(person_name: str, folder_name: str, arabic_char: str, video_source: str | int):
-    extractor = HandExtractor(static_mode=False)
-    cap = cv2.VideoCapture(video_source)
-
-    if not cap.isOpened():
-        print(f"[خطأ] تعذر فتح الفيديو أو الكاميرا: {video_source}")
+    try:
+        extractor = HandExtractor(static_mode=False)
+    except RuntimeError as error:
+        print(f"[خطأ] {error}")
         return
 
-    rows = []
-    print(f"\nجاري استخراج قراءات حرف ({arabic_char} -> {folder_name}) لـ ({person_name})...")
+    with extractor:
+        cap = cv2.VideoCapture(video_source)
+        rows = []
 
-    while cap.isOpened():
-        ret, frame = cap.read()
-        if not ret:
-            break
+        try:
+            if not cap.isOpened():
+                print(f"[خطأ] تعذر فتح الفيديو أو الكاميرا: {video_source}")
+                return
 
-        if video_source == 0:
-            frame = cv2.flip(frame, 1)
+            print(f"\nجاري استخراج قراءات حرف ({arabic_char} -> {folder_name}) لـ ({person_name})...")
 
-        features = extractor.extract_normalized(frame)
-        if features is not None:
-            rows.append(features)
+            while cap.isOpened():
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-        cv2.putText(
-            frame,
-            f"{person_name} | {folder_name} | Frames: {len(rows)}",
-            (15, 35),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
-            (0, 255, 0),
-            2,
-        )
-        cv2.imshow("Wesal AI - Data Extractor (Press Q to stop)", frame)
+                if video_source == 0:
+                    frame = cv2.flip(frame, 1)
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+                features = extractor.extract_normalized(frame)
+                if features is not None:
+                    rows.append(features)
 
-    cap.release()
-    cv2.destroyAllWindows()
+                cv2.putText(
+                    frame,
+                    f"{person_name} | {folder_name} | Frames: {len(rows)}",
+                    (15, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 255, 0),
+                    2,
+                )
+                cv2.imshow("Wesal AI - Data Extractor (Press Q to stop)", frame)
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
 
     if not rows:
         print("[تحذير] لم يتم اكتشاف أي يد في الفيديو! تأكد من الإضاءة ووضوح اليد.")
