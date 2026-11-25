@@ -1,4 +1,6 @@
 from collections import defaultdict
+from datetime import datetime
+import json
 from pathlib import Path
 import re
 
@@ -10,6 +12,7 @@ from src.models.static_classifier import StaticSignClassifier
 
 DATA_DIR = Path("data/letters")
 MODEL_PATH = Path("saved_models/letters_model.pkl")
+SUMMARY_PATH = Path("saved_models/letters_model_summary.json")
 
 EXPECTED_FEATURES = 63
 EDGE_TRIM = 3          # Drop first/last N transition frames per file
@@ -103,8 +106,8 @@ def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray):
     )
     train_idx, test_idx = best_split
 
-    train_subj = sorted(set(groups[train_idx]))
-    test_subj = sorted(set(groups[test_idx]))
+    train_subj = [str(s) for s in sorted(set(groups[train_idx]))]
+    test_subj = [str(s) for s in sorted(set(groups[test_idx]))]
     assert set(train_subj).isdisjoint(set(test_subj)), "Data leakage detected!"
 
     print(f"[SPLIT] Train subjects ({len(train_idx)} rows): {train_subj}")
@@ -114,19 +117,38 @@ def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray):
 
 if __name__ == "__main__":
     X, y, groups = load_dataset()
-    if len(set(y)) < 2:
+    unique_classes = sorted(set(y))
+    if len(unique_classes) < 2:
         raise SystemExit("[ERROR] Need at least 2 letters to train.")
 
     X_train, X_test, y_train, y_test = split_by_subject(X, y, groups)
 
     best_model, best_acc, best_name = None, -1.0, ""
-    for m_type in ("svm", "rf"):
-        clf = StaticSignClassifier(model_type=m_type)
-        clf.train(X_train, y_train)
+    results_summary = {}
+
+    for m_type in ("rf", "svm"):
+        clf = StaticSignClassifier(model_type=m_type, random_state=42)
+        clf.train(X_train, y_train, copies=1)
         acc = clf.evaluate(X_test, y_test)
+        results_summary[m_type] = round(float(acc), 4)
         if acc > best_acc:
             best_acc, best_model, best_name = acc, clf, m_type
 
     MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     best_model.save(str(MODEL_PATH))
+
+    summary_data = {
+        "timestamp": datetime.now().isoformat(),
+        "best_model": best_name.upper(),
+        "best_accuracy": round(float(best_acc), 4),
+        "comparison_accuracy": results_summary,
+        "num_classes": len(unique_classes),
+        "classes": [str(c) for c in unique_classes],
+        "total_samples": int(len(X)),
+        "model_file": str(MODEL_PATH),
+    }
+    with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
+        json.dump(summary_data, f, ensure_ascii=False, indent=2)
+
     print(f"[SAVED] Best model ({best_name.upper()}) | Accuracy: {best_acc * 100:.2f}% -> {MODEL_PATH}")
+    print(f"[SAVED] Training summary -> {SUMMARY_PATH}")
