@@ -2,7 +2,7 @@
 pandas
 scikit-learn
 opencv-python
-mediapipe
+mediapipe==0.10.31
 torch
 pygame
 pyttsx3

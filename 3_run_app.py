@@ -35,128 +35,134 @@ def run_realtime():
     clf.model = StaticSignClassifier.load(model_path)
 
     # Initialize hand extractor
-    extractor = HandExtractor(static_mode=False)
+    try:
+        extractor = HandExtractor(static_mode=False)
+    except RuntimeError as error:
+        print(f"[Error] {error}")
+        return
 
-    # Initialize Deduplicator
-    dedup = Deduplicator(
-        stability_threshold=15,
-        release_threshold=5,
-        confidence_threshold=0.65
-    )
-
-    # Open webcam
-    cap = cv2.VideoCapture(0)
-
-    print("=== Wesal AI Started ===")
-    print("C: Clear | Space: Add Space | Backspace: Delete | Q: Quit")
-
-    last_printed_text = ""
-
-    while cap.isOpened():
-
-        ret, frame = cap.read()
-
-        if not ret:
-            break
-
-        frame = cv2.flip(frame, 1)
-
-        features = extractor.extract_normalized(frame)
-
-        display_text = "No Hand"
-        color = (0, 0, 255)
-
-        if features is not None:
-
-            pred_folder, conf = clf.predict_with_confidence(features)
-
-            arabic_char = FOLDER_TO_ARABIC.get(
-                pred_folder,
-                pred_folder
-            )
-
-            # Send prediction to Deduplicator
-            dedup.update(arabic_char, conf)
-
-            if conf >= 0.65:
-
-                display_text = f"{pred_folder.upper()} ({conf * 100:.0f}%)"
-                color = (0, 255, 0)
-
-            else:
-
-                display_text = f"Uncertain ({conf * 100:.0f}%)"
-                color = (0, 165, 255)
-
-        else:
-
-            # Hand disappeared
-            dedup.update(None)
-
-        # Get accumulated Arabic text
-        current_text = dedup.get_text()
-
-        # Print Arabic text only when it changes
-        if current_text != last_printed_text:
-
-            print(f"\rالكلمة المتكونة: {current_text}       ", end="", flush=True)
-
-            last_printed_text = current_text
-
-        # Convert Arabic sequence to folder names for OpenCV display
-        english_seq = " ".join(
-            ARABIC_TO_FOLDER.get(ch, ch)
-            for ch in current_text
+    with extractor:
+        # Initialize Deduplicator
+        dedup = Deduplicator(
+            stability_threshold=15,
+            release_threshold=5,
+            confidence_threshold=0.65
         )
 
-        # Display live prediction
-        cv2.putText(
-            frame,
-            f"Live: {display_text}",
-            (15, 45),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.1,
-            color,
-            3
-        )
+        # Open webcam
+        cap = cv2.VideoCapture(0)
 
-        # Display accumulated sequence
-        cv2.putText(
-            frame,
-            f"Sequence: {english_seq}",
-            (15, 90),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
-            (255, 255, 0),
-            2
-        )
+        try:
+            print("=== Wesal AI Started ===")
+            print("C: Clear | Space: Add Space | Backspace: Delete | Q: Quit")
 
-        cv2.imshow("Wesal AI - Real-Time Test", frame)
-
-        key = cv2.waitKey(1) & 0xFF
-
-        if key == ord("q"):
-            break
-
-        elif key == ord("c"):
-
-            dedup.clear()
             last_printed_text = ""
 
-            print("\rتم مسح النص بالكامل!             ", end="", flush=True)
+            while cap.isOpened():
 
-        elif key == ord(" "):
+                ret, frame = cap.read()
 
-            dedup.add_space()
+                if not ret:
+                    break
 
-        elif key == 8 or key == 127:
+                frame = cv2.flip(frame, 1)
 
-            dedup.backspace()
+                features = extractor.extract_normalized(frame)
 
-    cap.release()
-    cv2.destroyAllWindows()
+                display_text = "No Hand"
+                color = (0, 0, 255)
 
-    print("\nFinal Text:", dedup.get_text())
+                if features is not None:
+
+                    pred_folder, conf = clf.predict_with_confidence(features)
+
+                    arabic_char = FOLDER_TO_ARABIC.get(
+                        pred_folder,
+                        pred_folder
+                    )
+
+                    # Send prediction to Deduplicator
+                    dedup.update(arabic_char, conf)
+
+                    if conf >= 0.65:
+
+                        display_text = f"{pred_folder.upper()} ({conf * 100:.0f}%)"
+                        color = (0, 255, 0)
+
+                    else:
+
+                        display_text = f"Uncertain ({conf * 100:.0f}%)"
+                        color = (0, 165, 255)
+
+                else:
+
+                    # Hand disappeared
+                    dedup.update(None)
+
+                # Get accumulated Arabic text
+                current_text = dedup.get_text()
+
+                # Print Arabic text only when it changes
+                if current_text != last_printed_text:
+
+                    print(f"\rالكلمة المتكونة: {current_text}       ", end="", flush=True)
+
+                    last_printed_text = current_text
+
+                # Convert Arabic sequence to folder names for OpenCV display
+                english_seq = " ".join(
+                    ARABIC_TO_FOLDER.get(ch, ch)
+                    for ch in current_text
+                )
+
+                # Display live prediction
+                cv2.putText(
+                    frame,
+                    f"Live: {display_text}",
+                    (15, 45),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.1,
+                    color,
+                    3
+                )
+
+                # Display accumulated sequence
+                cv2.putText(
+                    frame,
+                    f"Sequence: {english_seq}",
+                    (15, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 255, 0),
+                    2
+                )
+
+                cv2.imshow("Wesal AI - Real-Time Test", frame)
+
+                key = cv2.waitKey(1) & 0xFF
+
+                if key == ord("q"):
+                    break
+
+                elif key == ord("c"):
+
+                    dedup.clear()
+                    last_printed_text = ""
+
+                    print("\rتم مسح النص بالكامل!             ", end="", flush=True)
+
+                elif key == ord(" "):
+
+                    dedup.add_space()
+
+                elif key == 8 or key == 127:
+
+                    dedup.backspace()
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+
+        print("\nFinal Text:", dedup.get_text())
 
 
 if __name__ == "__main__":
