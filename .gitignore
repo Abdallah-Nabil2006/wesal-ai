@@ -7,3 +7,6 @@ __pycache__/
 *.avi
 *.mov
 .venv/
+_tmp_extract/
+*.pkl
+.history

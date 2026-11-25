@@ -5,6 +5,7 @@ import cv2
 import pandas as pd
 from src.vision.hand_extractor import HandExtractor
 
+
 # قاموس يربط الحرف العربي باسم الفولدر الإنجليزي الموحد
 ARABIC_TO_FOLDER = {
     "أ": "alef",

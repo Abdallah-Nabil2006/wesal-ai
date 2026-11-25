@@ -4,3 +4,6 @@ scikit-learn
 opencv-python
 mediapipe
 torch
+pygame
+pyttsx3
+edge-tts

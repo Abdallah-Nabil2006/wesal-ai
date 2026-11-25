@@ -1,0 +1,42 @@
+{
+  "timestamp": "2026-11-25T13:52:47.774849",
+  "best_model": "RF",
+  "best_accuracy": 0.7632,
+  "comparison_accuracy": {
+    "rf": 0.7632,
+    "svm": 0.7606
+  },
+  "num_classes": 28,
+  "classes": [
+    "ain",
+    "alef",
+    "baa",
+    "dad",
+    "dal",
+    "faa",
+    "ghain",
+    "haa",
+    "heh",
+    "jeem",
+    "kaf",
+    "khaa",
+    "lam",
+    "meem",
+    "noon",
+    "qaf",
+    "raa",
+    "sad",
+    "seen",
+    "sheen",
+    "taa",
+    "tah",
+    "thaa",
+    "thal",
+    "waw",
+    "yaa",
+    "zah",
+    "zay"
+  ],
+  "total_samples": 61942,
+  "model_file": "saved_models\\letters_model.pkl"
+}

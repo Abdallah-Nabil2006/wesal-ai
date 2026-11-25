@@ -1,17 +1,22 @@
 import joblib
 import numpy as np
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report
-from sklearn.pipeline import make_pipeline
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
-from sklearn.ensemble import RandomForestClassifier
 
 
-def augment_landmarks(X: np.ndarray, y: np.ndarray, copies: int = 5) -> tuple[np.ndarray, np.ndarray]:
+def augment_landmarks(X: np.ndarray, y: np.ndarray, copies: int = 2) -> tuple[np.ndarray, np.ndarray]:
     """
     توليد نسخ متنوعة هندسياً (دوران 3D، تغيير نسب الكف، وتشويش مفاصل)
     لضمان تعميم الموديل على أي مكان وإضاءة وزاوية كاميرا.
     """
+    if copies <= 0:
+        return X, y
+
     rng = np.random.default_rng(42)
     X_aug, y_aug = [X], [y]
 
@@ -19,10 +24,10 @@ def augment_landmarks(X: np.ndarray, y: np.ndarray, copies: int = 5) -> tuple[np
         pts = X.reshape(-1, 21, 3).copy()
         n = len(pts)
 
-        # 1. دوران 3D خفيف حول X (إمالة) و Y (التفاف جانبي) و Z (دوران مستوي)
-        ax = rng.uniform(-0.20, 0.20, size=(n, 1))  # ~ ±11 درجة
-        ay = rng.uniform(-0.26, 0.26, size=(n, 1))  # ~ ±15 درجة
-        az = rng.uniform(-0.26, 0.26, size=(n, 1))  # ~ ±15 درجة
+        # 1. دوران 3D خفيف حول X و Y و Z
+        ax = rng.uniform(-0.20, 0.20, size=(n, 1))
+        ay = rng.uniform(-0.26, 0.26, size=(n, 1))
+        az = rng.uniform(-0.26, 0.26, size=(n, 1))
 
         # دوران Z
         x1 = pts[:, :, 0] * np.cos(az) - pts[:, :, 1] * np.sin(az)
@@ -47,7 +52,7 @@ def augment_landmarks(X: np.ndarray, y: np.ndarray, copies: int = 5) -> tuple[np
         pts[:, :, :2] += rng.normal(0, 0.012, size=(n, 21, 2))
         pts[:, :, 2] += rng.normal(0, 0.020, size=(n, 21))
 
-        # إعادة التطبيع بعد التعديل عشان يفضل المدى متطابق مع وقت التشغيل
+        # إعادة التطبيع
         max_vals = np.max(np.abs(pts), axis=(1, 2), keepdims=True)
         max_vals[max_vals == 0] = 1.0
         pts /= max_vals
@@ -59,30 +64,56 @@ def augment_landmarks(X: np.ndarray, y: np.ndarray, copies: int = 5) -> tuple[np
 
 
 class StaticSignClassifier:
-    def __init__(self, model_type: str = "svm"):
+    def __init__(self, model_type: str = "svm", random_state: int = 42):
         self.model_type = model_type.lower()
+        self.random_state = random_state
+
         if self.model_type == "svm":
-            self.model = make_pipeline(
-                StandardScaler(),
-                SVC(kernel="rbf", C=1.5, gamma="scale", probability=True, class_weight="balanced", random_state=42),
+            base_svc = SVC(
+                kernel="rbf",
+                C=1.5,
+                gamma="scale",
+                class_weight="balanced",
+                cache_size=1000,
+                random_state=self.random_state,
             )
+            self.model = Pipeline([
+                ("scaler", StandardScaler()),
+                ("classifier", CalibratedClassifierCV(base_svc, cv=2)),
+            ])
         elif self.model_type == "rf":
-            self.model = RandomForestClassifier(
-                n_estimators=200, max_depth=12, class_weight="balanced", random_state=42, n_jobs=-1
-            )
+            self.model = Pipeline([
+                ("scaler", StandardScaler()),
+                ("classifier", RandomForestClassifier(
+                    n_estimators=200,
+                    max_depth=16,
+                    class_weight="balanced",
+                    random_state=self.random_state,
+                    n_jobs=-1,
+                )),
+            ])
         else:
             raise ValueError("Unsupported model_type. Choose 'svm' or 'rf'.")
 
-    def train(self, X_train: np.ndarray, y_train: np.ndarray):
-        X_train_aug, y_train_aug = augment_landmarks(X_train, y_train, copies=5)
+    def train(self, X_train: np.ndarray, y_train: np.ndarray, copies: int = 1):
+        X_train_aug, y_train_aug = augment_landmarks(X_train, y_train, copies=copies)
+        if self.model_type == "svm" and len(X_train_aug) > 25000:
+            X_train_aug, _, y_train_aug, _ = train_test_split(
+                X_train_aug,
+                y_train_aug,
+                train_size=25000,
+                random_state=self.random_state,
+                stratify=y_train_aug,
+            )
         self.model.fit(X_train_aug, y_train_aug)
 
     def evaluate(self, X_test: np.ndarray, y_test: np.ndarray) -> float:
         preds = self.model.predict(X_test)
         acc = accuracy_score(y_test, preds)
+        self.last_report = classification_report(y_test, preds)
         print(f"\n--- تقرير أداء الموديل ({self.model_type.upper()}) ---")
         print(f"الدقة (Accuracy): {acc * 100:.2f}%")
-        print(classification_report(y_test, preds))
+        print(self.last_report)
         return acc
 
     def predict_with_confidence(self, features: np.ndarray) -> tuple[str, float]:
