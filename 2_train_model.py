@@ -2,10 +2,18 @@ import glob
 import os
 import pandas as pd
 from sklearn.model_selection import train_test_split
+from src.data.validator import DatasetValidator
 from src.models.static_classifier import StaticSignClassifier
 
 
-def load_dataset(data_dir: str = os.path.join("data", "letters")):
+def load_dataset(data_dir: str = os.path.join("data", "letters"), validate: bool = True):
+    if validate:
+        validator = DatasetValidator()
+        report = validator.validate_directory(data_dir)
+        print(report.format_report())
+        if not report.passed:
+            raise ValueError("فشل فحص جودة البيانات! يرجى مراجعة الأخطاء أعلاه قبل التدريب.")
+
     X_list, y_list = [], []
 
     if not os.path.exists(data_dir):
