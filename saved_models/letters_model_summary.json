@@ -1,10 +1,10 @@
 {
-  "timestamp": "2026-11-25T13:52:47.774849",
+  "timestamp": "2026-11-25T17:17:00.224932",
   "best_model": "RF",
-  "best_accuracy": 0.7632,
+  "best_accuracy": 0.5365,
   "comparison_accuracy": {
-    "rf": 0.7632,
-    "svm": 0.7606
+    "rf": 0.5365,
+    "svm": 0.4316
   },
   "num_classes": 28,
   "classes": [
@@ -37,6 +37,6 @@
     "zah",
     "zay"
   ],
-  "total_samples": 61942,
+  "total_samples": 61959,
   "model_file": "saved_models\\letters_model.pkl"
 }
