@@ -1,74 +1,142 @@
-import glob
-import json
-import os
+from collections import defaultdict
 from datetime import datetime
+import json
+from pathlib import Path
+import re
+
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+
 from src.models.static_classifier import StaticSignClassifier
 
+DATA_DIR = Path("data/letters")
+MODEL_PATH = Path("saved_models/letters_model.pkl")
+SUMMARY_PATH = Path("saved_models/letters_model_summary.json")
 
-def load_dataset(data_dir: str = os.path.join("data", "letters")):
-    X_list, y_list = [], []
+EXPECTED_FEATURES = 63
+EDGE_TRIM = 3          # Drop first/last N transition frames per file
+MAX_PER_SUBJECT = 250  # Cap samples per person per letter
+MIN_PER_LETTER = 300   # Minimum warning threshold per letter
 
-    if not os.path.exists(data_dir):
-        raise FileNotFoundError(f"الفولدر غير موجود: {data_dir}")
 
-    for letter_folder in sorted(os.listdir(data_dir)):
-        folder_path = os.path.join(data_dir, letter_folder)
-        if not os.path.isdir(folder_path):
-            continue
+def get_subject_id(filepath: Path) -> str:
+    """Normalize filenames like 'abdallah1.csv' or 'abdoellaithy 1.csv' -> subject name."""
+    stem = filepath.stem.lower().strip()
+    return re.sub(r"[\s_\-]*\d+$", "", stem).strip() or stem
 
-        csv_files = glob.glob(os.path.join(folder_path, "*.csv"))
-        for csv_file in csv_files:
-            df = pd.read_csv(csv_file)
-            if df.empty:
-                continue
-            X_list.append(df.values)
-            y_list.extend([letter_folder] * len(df))
+
+def clean_dataframe(df: pd.DataFrame) -> tuple[np.ndarray, int]:
+    """Validate 63 features, trim edge frames, and drop NaN/zero/unnormalized rows."""
+    if df.empty or df.shape[1] != EXPECTED_FEATURES:
+        return np.empty((0, EXPECTED_FEATURES), dtype=np.float32), len(df)
+
+    raw_len = len(df)
+    data = df.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float32)
+
+    if len(data) >= 30:
+        data = data[EDGE_TRIM:-EDGE_TRIM]
+
+    valid_mask = (
+        np.all(np.isfinite(data), axis=1)
+        & ~np.all(np.isclose(data, 0.0, atol=1e-6), axis=1)
+        & (np.max(np.abs(data), axis=1) <= 1.05)
+    )
+    cleaned = data[valid_mask]
+    return cleaned, raw_len - len(cleaned)
+
+
+def load_dataset(data_dir: Path = DATA_DIR) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not data_dir.exists():
+        raise FileNotFoundError(f"Directory not found: {data_dir}")
+
+    grouped = defaultdict(lambda: defaultdict(list))
+    total_rejected = 0
+
+    for letter_dir in sorted(p for p in data_dir.iterdir() if p.is_dir()):
+        for csv_path in sorted(letter_dir.glob("*.csv")):
+            df = pd.read_csv(csv_path)
+            cleaned, rejected = clean_dataframe(df)
+            total_rejected += rejected
+            if len(cleaned) > 0:
+                grouped[letter_dir.name][get_subject_id(csv_path)].append(cleaned)
+
+    X_list, y_list, groups_list = [], [], []
+    print(f"\n{'Letter':<10} {'Subjects':>8} {'Samples':>9} {'Status':>8}")
+    print("-" * 40)
+
+    for letter, subjects in sorted(grouped.items()):
+        letter_total = 0
+        for subject, arrays in sorted(subjects.items()):
+            merged = np.vstack(arrays)
+            # Uniformly subsample if one person has too many frames
+            if len(merged) > MAX_PER_SUBJECT:
+                idx = np.linspace(0, len(merged) - 1, MAX_PER_SUBJECT, dtype=int)
+                merged = merged[idx]
+
+            X_list.append(merged)
+            y_list.extend([letter] * len(merged))
+            groups_list.extend([subject] * len(merged))
+            letter_total += len(merged)
+
+        status = "OK" if letter_total >= MIN_PER_LETTER else "LOW"
+        print(f"{letter:<10} {len(subjects):>8} {letter_total:>9} {status:>8}")
 
     if not X_list:
-        raise ValueError("لا توجد بيانات CSV كافية للتدريب داخل data/letters!")
+        raise ValueError(f"No valid CSV data found in {data_dir}")
 
-    X = np.vstack(X_list)
-    y = np.array(y_list)
-    return X, y
+    print(f"\n[INFO] Total rejected rows (edges/corrupted/unnormalized): {total_rejected}")
+    return np.vstack(X_list), np.array(y_list), np.array(groups_list)
+
+
+def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray):
+    """Split train/test with zero subject overlap (prevents data leakage)."""
+    unique_subjects = sorted(set(groups))
+    if len(unique_subjects) < 2:
+        print("[WARNING] Fewer than 2 subjects found; falling back to stratified random split.")
+        return train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+
+    n_splits = min(5, len(unique_subjects))
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+
+    # Pick the fold that covers the most letters in the test set
+    best_split = max(
+        sgkf.split(X, y, groups),
+        key=lambda idx: (len(set(y[idx[1]])), -abs(len(idx[1]) / len(y) - 0.2)),
+    )
+    train_idx, test_idx = best_split
+
+    train_subj = [str(s) for s in sorted(set(groups[train_idx]))]
+    test_subj = [str(s) for s in sorted(set(groups[test_idx]))]
+    assert set(train_subj).isdisjoint(set(test_subj)), "Data leakage detected!"
+
+    print(f"[SPLIT] Train subjects ({len(train_idx)} rows): {train_subj}")
+    print(f"[SPLIT] Test  subjects ({len(test_idx)} rows): {test_subj}\n")
+    return X[train_idx], X[test_idx], y[train_idx], y[test_idx]
 
 
 if __name__ == "__main__":
-    print("جاري تجميع بيانات الحروف من data/letters/ ...")
-    X, y = load_dataset()
+    X, y, groups = load_dataset()
     unique_classes = sorted(set(y))
-    print(f"تم تحميل {len(X)} عينة موزعة على {len(unique_classes)} حروف: {unique_classes}")
-
     if len(unique_classes) < 2:
-        print("[تنبيه] لازم يكون عندك حرفين على الأقل عشان تدرب الموديل!")
-        exit(1)
+        raise SystemExit("[ERROR] Need at least 2 letters to train.")
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
+    X_train, X_test, y_train, y_test = split_by_subject(X, y, groups)
 
-    best_model = None
-    best_acc = -1.0
-    best_name = ""
+    best_model, best_acc, best_name = None, -1.0, ""
     results_summary = {}
 
-    for m_type in ["rf", "svm"]:
+    for m_type in ("rf", "svm"):
         clf = StaticSignClassifier(model_type=m_type, random_state=42)
         clf.train(X_train, y_train, copies=1)
         acc = clf.evaluate(X_test, y_test)
         results_summary[m_type] = round(float(acc), 4)
         if acc > best_acc:
-            best_acc = acc
-            best_model = clf
-            best_name = m_type
+            best_acc, best_model, best_name = acc, clf, m_type
 
-    os.makedirs("saved_models", exist_ok=True)
-    save_path = os.path.join("saved_models", "letters_model.pkl")
-    best_model.save(save_path)
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    best_model.save(str(MODEL_PATH))
 
-    summary_path = os.path.join("saved_models", "letters_model_summary.json")
     summary_data = {
         "timestamp": datetime.now().isoformat(),
         "best_model": best_name.upper(),
@@ -77,10 +145,10 @@ if __name__ == "__main__":
         "num_classes": len(unique_classes),
         "classes": [str(c) for c in unique_classes],
         "total_samples": int(len(X)),
-        "model_file": save_path,
+        "model_file": str(MODEL_PATH),
     }
-    with open(summary_path, "w", encoding="utf-8") as f:
+    with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
         json.dump(summary_data, f, ensure_ascii=False, indent=2)
 
-    print(f"[تم الحفظ] الموديل الأفضل ({best_name.upper()}) بدقة {best_acc * 100:.2f}% في: {save_path}")
-    print(f"[سجل الطراز] تم حفظ ملخص التدريب في: {summary_path}")
+    print(f"[SAVED] Best model ({best_name.upper()}) | Accuracy: {best_acc * 100:.2f}% -> {MODEL_PATH}")
+    print(f"[SAVED] Training summary -> {SUMMARY_PATH}")
