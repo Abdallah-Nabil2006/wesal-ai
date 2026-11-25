@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 
+from src.data.validator import DatasetValidator
 from src.models.static_classifier import StaticSignClassifier
 
 DATA_DIR = Path("data/letters")
@@ -46,7 +47,17 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[np.ndarray, int]:
     return cleaned, raw_len - len(cleaned)
 
 
-def load_dataset(data_dir: Path = DATA_DIR) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_dataset(
+    data_dir: Path | str = DATA_DIR, validate: bool = True
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    data_dir = Path(data_dir)
+    if validate:
+        validator = DatasetValidator()
+        report = validator.validate_directory(str(data_dir))
+        print(report.format_report())
+        if not report.passed:
+            raise ValueError("فشل فحص جودة البيانات! يرجى مراجعة الأخطاء أعلاه قبل التدريب.")
+
     if not data_dir.exists():
         raise FileNotFoundError(f"Directory not found: {data_dir}")
 
