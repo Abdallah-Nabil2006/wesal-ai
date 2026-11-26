@@ -80,7 +80,6 @@ def load_dataset(
         letter_total = 0
         for subject, arrays in sorted(subjects.items()):
             merged = np.vstack(arrays)
-            # Uniformly subsample if one person has too many frames
             if len(merged) > MAX_PER_SUBJECT:
                 idx = np.linspace(0, len(merged) - 1, MAX_PER_SUBJECT, dtype=int)
                 merged = merged[idx]
@@ -100,17 +99,16 @@ def load_dataset(
     return np.vstack(X_list), np.array(y_list), np.array(groups_list)
 
 
-def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray):
+def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray, random_state: int = 42):
     """Split train/test with zero subject overlap (prevents data leakage)."""
     unique_subjects = sorted(set(groups))
     if len(unique_subjects) < 2:
         print("[WARNING] Fewer than 2 subjects found; falling back to stratified random split.")
-        return train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+        return train_test_split(X, y, test_size=0.2, random_state=random_state, stratify=y)
 
     n_splits = min(5, len(unique_subjects))
-    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
 
-    # Pick the fold that covers the most letters in the test set
     best_split = max(
         sgkf.split(X, y, groups),
         key=lambda idx: (len(set(y[idx[1]])), -abs(len(idx[1]) / len(y) - 0.2)),
@@ -126,40 +124,70 @@ def split_by_subject(X: np.ndarray, y: np.ndarray, groups: np.ndarray):
     return X[train_idx], X[test_idx], y[train_idx], y[test_idx]
 
 
-if __name__ == "__main__":
-    X, y, groups = load_dataset()
+def run_training_pipeline(
+    data_dir: Path | str = DATA_DIR,
+    model_path: Path | str = MODEL_PATH,
+    summary_path: Path | str = SUMMARY_PATH,
+    random_state: int = 42,
+    aug_copies: int = 1,
+    validate: bool = True,
+) -> dict:
+    """Run leak-free training, per-class evaluation, and save reproducible summary."""
+    X, y, groups = load_dataset(data_dir=data_dir, validate=validate)
     unique_classes = sorted(set(y))
     if len(unique_classes) < 2:
-        raise SystemExit("[ERROR] Need at least 2 letters to train.")
+        raise ValueError("Need at least 2 letters to train.")
 
-    X_train, X_test, y_train, y_test = split_by_subject(X, y, groups)
+    X_train, X_test, y_train, y_test = split_by_subject(X, y, groups, random_state=random_state)
 
-    best_model, best_acc, best_name = None, -1.0, ""
-    results_summary = {}
+    best_model, comparison_report = StaticSignClassifier.compare_models(
+        X_train=X_train,
+        y_train=y_train,
+        X_test=X_test,
+        y_test=y_test,
+        model_types=("rf", "svm"),
+        copies=aug_copies,
+        random_state=random_state,
+    )
 
-    for m_type in ("rf", "svm"):
-        clf = StaticSignClassifier(model_type=m_type, random_state=42)
-        clf.train(X_train, y_train, copies=1)
-        acc = clf.evaluate(X_test, y_test)
-        results_summary[m_type] = round(float(acc), 4)
-        if acc > best_acc:
-            best_acc, best_model, best_name = acc, clf, m_type
+    model_path = Path(model_path)
+    summary_path = Path(summary_path)
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    best_model.save(str(model_path))
 
-    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    best_model.save(str(MODEL_PATH))
-
+    best_key = comparison_report["best_model"].lower()
     summary_data = {
         "timestamp": datetime.now().isoformat(),
-        "best_model": best_name.upper(),
-        "best_accuracy": round(float(best_acc), 4),
-        "comparison_accuracy": results_summary,
-        "num_classes": len(unique_classes),
-        "classes": [str(c) for c in unique_classes],
-        "total_samples": int(len(X)),
-        "model_file": str(MODEL_PATH),
+        "reproducibility": {
+            "random_state": random_state,
+            "aug_copies": aug_copies,
+            "edge_trim": EDGE_TRIM,
+            "max_per_subject": MAX_PER_SUBJECT,
+            "min_per_letter": MIN_PER_LETTER,
+        },
+        "dataset_split": {
+            "total_samples": int(len(X)),
+            "train_samples": int(len(X_train)),
+            "test_samples": int(len(X_test)),
+            "num_classes": len(unique_classes),
+            "classes": [str(c) for c in unique_classes],
+        },
+        "best_model": comparison_report["best_model"],
+        "best_accuracy": comparison_report["best_accuracy"],
+        "comparison_accuracy": comparison_report["models"],
+        "per_class_metrics": comparison_report["models"][best_key]["per_class_metrics"],
+        "model_file": str(model_path),
     }
-    with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
+    with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary_data, f, ensure_ascii=False, indent=2)
 
-    print(f"[SAVED] Best model ({best_name.upper()}) | Accuracy: {best_acc * 100:.2f}% -> {MODEL_PATH}")
-    print(f"[SAVED] Training summary -> {SUMMARY_PATH}")
+    print(
+        f"[SAVED] Best model ({comparison_report['best_model']}) | "
+        f"Accuracy: {comparison_report['best_accuracy'] * 100:.2f}% -> {model_path}"
+    )
+    print(f"[SAVED] Training summary -> {summary_path}")
+    return summary_data
+
+
+if __name__ == "__main__":
+    run_training_pipeline()
