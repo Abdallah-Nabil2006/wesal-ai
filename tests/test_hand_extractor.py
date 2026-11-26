@@ -620,3 +620,172 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
         app_mod.run_realtime()
 
     assert events == ["cap.release", "cv2.destroyAllWindows", "extractor.close"]
+    
+    
+    # ---------------------------------------------------------------------------
+# Normalization, Invariance & Validation Tests
+# ---------------------------------------------------------------------------
+
+def _make_base_hand() -> np.ndarray:
+    """21 نقطة ليد افتراضية واقعية (الرسغ عند 0 والأصابع ممتدة لأعلى)."""
+    return np.array(
+        [
+            [0.50, 0.80, 0.00],   # 0: Wrist
+            [0.44, 0.75, -0.01],  # 1: Thumb CMC
+            [0.40, 0.69, -0.02],  # 2: Thumb MCP
+            [0.37, 0.63, -0.02],  # 3: Thumb IP
+            [0.35, 0.58, -0.03],  # 4: Thumb TIP
+            [0.45, 0.62, -0.01],  # 5: Index MCP
+            [0.44, 0.53, -0.02],  # 6: Index PIP
+            [0.43, 0.46, -0.02],  # 7: Index DIP
+            [0.42, 0.40, -0.03],  # 8: Index TIP
+            [0.50, 0.60, -0.01],  # 9: Middle MCP
+            [0.50, 0.50, -0.02],  # 10: Middle PIP
+            [0.50, 0.42, -0.02],  # 11: Middle DIP
+            [0.50, 0.35, -0.03],  # 12: Middle TIP
+            [0.55, 0.62, -0.01],  # 13: Ring MCP
+            [0.56, 0.53, -0.02],  # 14: Ring PIP
+            [0.57, 0.46, -0.02],  # 15: Ring DIP
+            [0.58, 0.40, -0.03],  # 16: Ring TIP
+            [0.60, 0.66, -0.01],  # 17: Pinky MCP
+            [0.62, 0.59, -0.02],  # 18: Pinky PIP
+            [0.64, 0.53, -0.02],  # 19: Pinky DIP
+            [0.66, 0.48, -0.03],  # 20: Pinky TIP
+        ],
+        dtype=np.float32,
+    )
+
+
+def _to_landmarks(coords: np.ndarray) -> list:
+    return [
+        types.SimpleNamespace(x=float(x), y=float(y), z=float(z))
+        for x, y, z in coords
+    ]
+
+
+def _rotate_2d(coords: np.ndarray, degrees: float) -> np.ndarray:
+    rad = np.deg2rad(degrees)
+    cos_a, sin_a = np.cos(rad), np.sin(rad)
+    origin = coords[0].copy()
+    rel = coords - origin
+    rotated = rel.copy()
+    rotated[:, 0] = rel[:, 0] * cos_a - rel[:, 1] * sin_a
+    rotated[:, 1] = rel[:, 0] * sin_a + rel[:, 1] * cos_a
+    return (rotated + origin).astype(np.float32)
+
+
+def test_normalize_landmarks_contract_and_bounds():
+    base_lm = _to_landmarks(_make_base_hand())
+    vec = hand_extractor.HandExtractor.normalize_landmarks(base_lm)
+
+    assert vec is not None
+    assert vec.shape == (63,)
+    assert vec.dtype == np.float32
+    assert np.all(np.isfinite(vec))
+    np.testing.assert_allclose(vec[:3], [0.0, 0.0, 0.0], atol=1e-6)
+
+    max_norm = float(np.max(np.linalg.norm(vec.reshape(21, 3), axis=1)))
+    assert np.isclose(max_norm, 1.0, atol=1e-5)
+
+
+def test_normalize_landmarks_translation_invariance():
+    base_coords = _make_base_hand()
+    base_vec = hand_extractor.HandExtractor.normalize_landmarks(_to_landmarks(base_coords))
+
+    for shift in (
+        np.array([0.25, -0.30, 0.05], dtype=np.float32),
+        np.array([-0.40, 0.15, -0.10], dtype=np.float32),
+        np.array([2.50, 3.00, 1.00], dtype=np.float32),
+    ):
+        shifted_vec = hand_extractor.HandExtractor.normalize_landmarks(
+            _to_landmarks(base_coords + shift)
+        )
+        assert shifted_vec is not None
+        np.testing.assert_allclose(shifted_vec, base_vec, atol=1e-5)
+
+
+def test_normalize_landmarks_proximity_and_distance_invariance():
+    base_coords = _make_base_hand()
+    base_vec = hand_extractor.HandExtractor.normalize_landmarks(_to_landmarks(base_coords))
+
+    for scale_factor in (0.25, 0.5, 1.8, 3.5):
+        scaled_vec = hand_extractor.HandExtractor.normalize_landmarks(
+            _to_landmarks(base_coords * scale_factor)
+        )
+        assert scaled_vec is not None
+        np.testing.assert_allclose(scaled_vec, base_vec, atol=1e-5)
+
+
+def test_normalize_landmarks_rotation_alignment_and_slight_tilt_stability():
+    base_coords = _make_base_hand()
+
+    # مع تفعيل align_rotation=True -> تطابق تام مع أي زاوية
+    aligned_base = hand_extractor.HandExtractor.normalize_landmarks(
+        _to_landmarks(base_coords), align_rotation=True
+    )
+    for angle in (-35.0, -15.0, -5.0, 5.0, 15.0, 40.0):
+        rot_vec = hand_extractor.HandExtractor.normalize_landmarks(
+            _to_landmarks(_rotate_2d(base_coords, angle)), align_rotation=True
+        )
+        assert rot_vec is not None
+        np.testing.assert_allclose(rot_vec, aligned_base, atol=1e-5)
+
+    # مع align_rotation=False -> استقرار عالٍ للزوايا البسيطة (±5°) وثبات المقياس الهندسي
+    unaligned_base = hand_extractor.HandExtractor.normalize_landmarks(
+        _to_landmarks(base_coords), align_rotation=False
+    )
+    for angle in (-5.0, 5.0):
+        rot_vec = hand_extractor.HandExtractor.normalize_landmarks(
+            _to_landmarks(_rotate_2d(base_coords, angle)), align_rotation=False
+        )
+        assert rot_vec is not None
+        cos_sim = float(
+            np.dot(unaligned_base, rot_vec)
+            / (np.linalg.norm(unaligned_base) * np.linalg.norm(rot_vec))
+        )
+        assert cos_sim > 0.99
+        max_norm = float(np.max(np.linalg.norm(rot_vec.reshape(21, 3), axis=1)))
+        assert np.isclose(max_norm, 1.0, atol=1e-5)
+
+
+def test_normalize_landmarks_combined_transform():
+    base_coords = _make_base_hand()
+    base_vec = hand_extractor.HandExtractor.normalize_landmarks(
+        _to_landmarks(base_coords), align_rotation=True
+    )
+
+    transformed = _rotate_2d(base_coords, 18.0) * 2.2 + np.array(
+        [-0.35, 0.42, 0.12], dtype=np.float32
+    )
+    transformed_vec = hand_extractor.HandExtractor.normalize_landmarks(
+        _to_landmarks(transformed), align_rotation=True
+    )
+    assert transformed_vec is not None
+    np.testing.assert_allclose(transformed_vec, base_vec, atol=1e-5)
+
+
+def test_normalize_landmarks_rejects_invalid_inputs():
+    base_coords = _make_base_hand()
+    base_lm = _to_landmarks(base_coords)
+
+    assert hand_extractor.HandExtractor.normalize_landmarks(None) is None
+    assert hand_extractor.HandExtractor.normalize_landmarks(base_lm[:20]) is None
+    assert hand_extractor.HandExtractor.normalize_landmarks(base_lm + [base_lm[0]]) is None
+
+    # نقطة ينقصها z
+    bad_attr = list(base_lm)
+    bad_attr[5] = types.SimpleNamespace(x=0.1, y=0.2)
+    assert hand_extractor.HandExtractor.normalize_landmarks(bad_attr) is None
+
+    # قيم NaN / Inf
+    nan_coords = base_coords.copy()
+    nan_coords[3, 1] = np.nan
+    assert hand_extractor.HandExtractor.normalize_landmarks(_to_landmarks(nan_coords)) is None
+
+    inf_coords = base_coords.copy()
+    inf_coords[8, 0] = np.inf
+    assert hand_extractor.HandExtractor.normalize_landmarks(_to_landmarks(inf_coords)) is None
+
+    # كل النقاط منطبقة (مقياس = 0)
+    collapsed = np.zeros((21, 3), dtype=np.float32)
+    assert hand_extractor.HandExtractor.normalize_landmarks(_to_landmarks(collapsed)) is None

@@ -23,7 +23,10 @@ EXPECTED_MODEL_FILES = {
     "hand_detector.tflite",
     "hand_landmarks_detector.tflite",
 }
-
+NUM_HAND_LANDMARKS = 21
+EXPECTED_FEATURE_DIM = NUM_HAND_LANDMARKS * 3  # 63
+MIN_SCALE_EPS = 1e-6
+MIDDLE_MCP_INDEX = 9  # قاعدة الإصبع الأوسط (محور الكف الأساسي)
 
 def is_valid_model_file(path: str) -> bool:
     """Return True if path is a non-empty, structurally valid MediaPipe task archive."""
@@ -109,7 +112,8 @@ class HandExtractor:
     def __init__(
         self,
         static_mode: bool = False,
-        min_detection_confidence: float = 0.7
+        min_detection_confidence: float = 0.7,
+        align_rotation: bool = False
     ):
         self._closed = False
         self.static_mode = static_mode
@@ -167,27 +171,123 @@ class HandExtractor:
                     "قد يكون ملف النموذج تالفًا أو غير متوافق مع إصدار MediaPipe."
                 ) from error
 
+    @staticmethod
+    def _validate_landmarks(landmarks) -> np.ndarray | None:
+        """
+        Validate that landmarks contains exactly 21 points, each with finite
+        numeric (x, y, z) attributes, and return a (21, 3) float32 array.
+        """
+        if landmarks is None:
+            return None
+
+        try:
+            landmarks_list = list(landmarks)
+        except TypeError:
+            return None
+
+        if len(landmarks_list) != NUM_HAND_LANDMARKS:
+            return None
+
+        rows = []
+        for lm in landmarks_list:
+            if not (hasattr(lm, "x") and hasattr(lm, "y") and hasattr(lm, "z")):
+                return None
+            try:
+                x = float(lm.x)
+                y = float(lm.y)
+                z = float(lm.z)
+            except (TypeError, ValueError):
+                return None
+            rows.append((x, y, z))
+
+        coords = np.asarray(rows, dtype=np.float32)
+
+        if coords.shape != (NUM_HAND_LANDMARKS, 3) or not np.all(np.isfinite(coords)):
+            return None
+
+        return coords
+
+
+    @staticmethod
+    def _align_2d_rotation(centered: np.ndarray) -> np.ndarray:
+        """
+        Rotate (x, y) around the wrist (origin) so the palm axis (0 -> 9)
+        points upright along -y, preserving the z depth coordinate.
+        """
+        vx = float(centered[MIDDLE_MCP_INDEX, 0])
+        vy = float(centered[MIDDLE_MCP_INDEX, 1])
+        xy_norm = float(np.hypot(vx, vy))
+
+        if xy_norm < MIN_SCALE_EPS:
+            return centered
+
+        # الزاوية المطلوبة لتوجيه محور الكف لأعلى (-y في إحداثيات الصورة)
+        angle = (-np.pi / 2.0) - float(np.arctan2(vy, vx))
+        cos_a = float(np.cos(angle))
+        sin_a = float(np.sin(angle))
+
+        rotated = centered.copy()
+        x = centered[:, 0]
+        y = centered[:, 1]
+        rotated[:, 0] = x * cos_a - y * sin_a
+        rotated[:, 1] = x * sin_a + y * cos_a
+        return rotated
+
+    @classmethod
+    def normalize_landmarks(
+        cls,
+        landmarks,
+        align_rotation: bool = False,
+    ) -> np.ndarray | None:
+        """
+        Validate 21 landmarks, center around wrist (Landmark 0),
+        optionally align 2D palm rotation, and scale by a single
+        3D Euclidean geometric scale into a finite (63,) float32 vector.
+        """
+        coords = cls._validate_landmarks(landmarks)
+        if coords is None:
+            return None
+
+        # 1. توسيط النقاط حول الرسغ (Landmark 0 يصبح [0, 0, 0])
+        centered = coords - coords[0]
+
+        # 2. تطبيع الدوران في المستوى (اختياري حسب حساسية الحروف للميل)
+        if align_rotation:
+            centered = cls._align_2d_rotation(centered)
+
+        # 3. التطبيع بمقياس هندسي واحد (أكبر مسافة إقليدية من الرسغ)
+        distances = np.linalg.norm(centered, axis=1)
+        scale = float(np.max(distances))
+
+        if not np.isfinite(scale) or scale < MIN_SCALE_EPS:
+            return None
+
+        normalized = (centered / scale).astype(np.float32, copy=False)
+        vector = normalized.reshape(EXPECTED_FEATURE_DIM)
+
+        # تحقق نهائي من الشكل وصلاحية كل القيم
+        if vector.shape != (EXPECTED_FEATURE_DIM,) or not np.all(np.isfinite(vector)):
+            return None
+
+        return vector
+
     def extract_normalized(self, frame_bgr: np.ndarray) -> np.ndarray | None:
         """
-        Extract 21 hand landmarks and convert them into
-        a normalized vector containing 63 values.
+        Extract 21 hand landmarks from a BGR frame and return a normalized
+        63-element float32 vector, or None if no valid hand is detected.
         """
+        if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+            return None
 
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
         if self.use_legacy:
             results = self.hands.process(rgb)
-
             if not results.multi_hand_landmarks:
                 return None
-
             landmarks = results.multi_hand_landmarks[0].landmark
-
         else:
-            mp_image = mp.Image(
-                image_format=mp.ImageFormat.SRGB,
-                data=rgb
-            )
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
             if self.static_mode:
                 results = self.detector.detect(mp_image)
@@ -199,24 +299,10 @@ class HandExtractor:
 
             if not results.hand_landmarks:
                 return None
-
             landmarks = results.hand_landmarks[0]
 
-        coords = np.array(
-            [[lm.x, lm.y, lm.z] for lm in landmarks],
-            dtype=np.float32
-        )
+        return self.normalize_landmarks(landmarks, align_rotation=self.align_rotation)
 
-        # Center coordinates around the wrist.
-        coords -= coords[0]
-
-        # Normalize coordinates to remove hand scale differences.
-        max_val = np.max(np.abs(coords))
-
-        if max_val > 0:
-            coords /= max_val
-
-        return coords.flatten()
 
     def __enter__(self):
         return self
