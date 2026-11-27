@@ -7,7 +7,7 @@ stt.py
 - التعرف على الكلام العربي من الميكروفون أو من ملف صوتي.
 - توفير درجة ثقة (confidence) اختيارية مع كل نتيجة.
 - وضع Streaming عبر callback لدمج النتيجة مباشرةً في الواجهة.
-- Fallback تلقائي لمحرك Google STT المجاني (بدون مفتاح API).
+- التحقق من موافقة المستخدم الصريحة (cloud_consent) قبل إرسال الصوت لـ Google STT.
 - واجهة thread-safe تعمل بشكل غير محجوب (non-blocking).
 """
 
@@ -26,11 +26,11 @@ try:
     import speech_recognition as sr
     _SR_AVAILABLE = True
 except ImportError:
+    sr = None  # type: ignore[assignment]
     _SR_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # حزمة pyaudio — مطلوبة لالتقاط صوت الميكروفون
-# (تثبيت: pip install pyaudio  أو  pip install pipwin && pipwin install pyaudio على Windows)
 # ---------------------------------------------------------------------------
 try:
     import pyaudio  # noqa: F401 — نتحقق فقط من وجودها
@@ -51,7 +51,7 @@ class STTResult:
     """النص العربي المُتعرَّف عليه (فارغ عند الفشل)."""
 
     confidence: float = 1.0
-    """درجة الثقة بين 0.0 و 1.0 (تُرجَع كـ 1.0 إذا لم تتوفرها الواجهة)."""
+    """درجة الثقة بين 0.0 و 1.0 (تُرجَع كـ 1.0 إذا لم توفرها الواجهة)."""
 
     success: bool = True
     """هل نجح التعرف؟"""
@@ -74,32 +74,7 @@ class ArabicSTT:
     محرك تحويل الكلام العربي إلى نص (Speech-to-Text).
 
     يعمل بشكل غير محجوب (non-blocking) عبر خيط خلفي مستقل.
-    يدعم الاستماع من الميكروفون أو من ملف WAV/Audio.
-
-    Parameters
-    ----------
-    language : str
-        رمز اللغة المُستخدَم (افتراضياً ``"ar-EG"`` للعربية المصرية).
-    energy_threshold : int
-        حساسية الميكروفون لاكتشاف بداية الكلام (200–4000).
-        قيمة أعلى = يتجاهل الضوضاء الخفيفة.
-    pause_threshold : float
-        الصمت بالثواني الذي يُعدّ نهاية الجملة (افتراضياً 0.8 ثانية).
-    timeout : float | None
-        أقصى وقت انتظار لبداية الكلام بالثواني (None = انتظار غير محدود).
-    phrase_time_limit : float | None
-        أقصى مدة لالتقاط جملة واحدة بالثواني (None = غير محدود).
-    on_result : callable | None
-        callback يُستدعى تلقائياً بكل ``STTResult`` جديدة (للـ Streaming mode).
-
-    Examples
-    --------
-    >>> stt = ArabicSTT()
-    >>> result = stt.listen_once()          # من الميكروفون
-    >>> print(result.text, result.confidence)
-
-    >>> result = stt.transcribe_file("audio.wav")   # من ملف
-    >>> print(result.text)
+    يدعم الاستماع من الميكروفون أو من ملف WAV/AIFF/FLAC.
     """
 
     def __init__(
@@ -110,6 +85,7 @@ class ArabicSTT:
         timeout: Optional[float] = 5.0,
         phrase_time_limit: Optional[float] = 10.0,
         on_result: Optional[Callable[[STTResult], None]] = None,
+        cloud_consent: bool = False,
     ) -> None:
         if not _SR_AVAILABLE:
             raise ImportError(
@@ -121,18 +97,28 @@ class ArabicSTT:
         self.timeout = timeout
         self.phrase_time_limit = phrase_time_limit
         self.on_result = on_result
+        self.cloud_consent = bool(cloud_consent)
 
         # إعداد المُعرِّف
         self._recognizer = sr.Recognizer()
         self._recognizer.energy_threshold = energy_threshold
         self._recognizer.pause_threshold = pause_threshold
-        self._recognizer.dynamic_energy_threshold = True  # يُكيِّف مستوى الضوضاء تلقائياً
+        self._recognizer.dynamic_energy_threshold = True
 
         # متغيرات الخيط الخلفي
         self._listening = False
         self._stop_event = threading.Event()
         self._result_queue: queue.Queue[STTResult] = queue.Queue()
         self._bg_thread: Optional[threading.Thread] = None
+
+    @property
+    def is_listening(self) -> bool:
+        """هل خيط الاستماع المستمر يعمل حالياً بالفعل؟"""
+        return self._listening
+
+    def set_cloud_consent(self, granted: bool) -> None:
+        """تحديث موافقة المستخدم على إرسال الصوت لخدمة Google STT."""
+        self.cloud_consent = bool(granted)
 
     # ------------------------------------------------------------------
     # الاستماع المُتزامن — listen_once
@@ -141,18 +127,16 @@ class ArabicSTT:
     def listen_once(self) -> STTResult:
         """
         التقاط جملة واحدة من الميكروفون وتحويلها إلى نص (مُتزامن/blocking).
-
-        يفتح الميكروفون فقط عند الاستدعاء ويُغلقه فور الانتهاء.
-
-        Returns
-        -------
-        STTResult
-            نتيجة التعرف مع النص والثقة، أو رسالة خطأ عند الفشل.
+        يفتح الميكروفون فقط عند الاستدعاء وبعد التحقق من الموافقة.
         """
         if not _PYAUDIO_AVAILABLE:
             return STTResult.failure(
-                "[STT] مكتبة 'pyaudio' غير مثبتة.\n"
-                "شغّل: pip install pyaudio"
+                "[STT] مكتبة 'pyaudio' غير مثبتة. شغّل: pip install pyaudio"
+            )
+
+        if not self.cloud_consent:
+            return STTResult.failure(
+                "[STT] يتطلب موافقة المستخدم أولاً لإرسال الصوت إلى Google STT."
             )
 
         try:
@@ -181,20 +165,14 @@ class ArabicSTT:
     # ------------------------------------------------------------------
 
     def transcribe_file(self, file_path: str) -> STTResult:
-        """
-        تحويل ملف صوتي (WAV / AIFF / FLAC) إلى نص عربي.
-
-        Parameters
-        ----------
-        file_path : str
-            المسار الكامل للملف الصوتي.
-
-        Returns
-        -------
-        STTResult
-        """
+        """تحويل ملف صوتي (WAV / AIFF / FLAC) إلى نص عربي."""
         if not os.path.isfile(file_path):
             return STTResult.failure(f"[STT] الملف غير موجود: {file_path}")
+
+        if not self.cloud_consent:
+            return STTResult.failure(
+                "[STT] يتطلب موافقة المستخدم أولاً لإرسال الصوت إلى Google STT."
+            )
 
         try:
             with sr.AudioFile(file_path) as source:
@@ -207,26 +185,31 @@ class ArabicSTT:
     # الاستماع المستمر (Streaming) — start_listening / stop_listening
     # ------------------------------------------------------------------
 
-    def start_listening(self) -> None:
+    def start_listening(self) -> bool:
         """
         بدء الاستماع المستمر من الميكروفون في خيط خلفي (non-blocking).
 
-        كل نتيجة تُرسَل تلقائياً إلى ``self.on_result`` إذا كانت مُعرَّفة،
-        وتُخزَّن أيضاً في ``self._result_queue`` للاستخدام اليدوي.
-
-        يفتح الميكروفون فقط بعد استدعاء هذه الدالة.
+        Returns
+        -------
+        bool
+            True إذا بدأ خيط الاستماع بنجاح (أو كان يعمل بالفعل)، وFalse عند الفشل.
         """
         if not _PYAUDIO_AVAILABLE:
-            print(
-                "[STT Warning] مكتبة 'pyaudio' غير مثبتة — "
-                "لا يمكن الاستماع من الميكروفون.\n"
-                "شغّل: pip install pyaudio"
+            err = STTResult.failure(
+                "[STT] مكتبة 'pyaudio' غير مثبتة — لا يمكن فتح الميكروفون."
             )
-            return
+            self._emit_result(err)
+            return False
+
+        if not self.cloud_consent:
+            err = STTResult.failure(
+                "[STT] لم تُمنح الموافقة لإرسال الصوت إلى Google STT."
+            )
+            self._emit_result(err)
+            return False
 
         if self._listening:
-            print("[STT] الاستماع المستمر يعمل بالفعل.")
-            return
+            return True
 
         self._stop_event.clear()
         self._listening = True
@@ -234,33 +217,23 @@ class ArabicSTT:
             target=self._streaming_loop, daemon=True, name="ArabicSTT-Stream"
         )
         self._bg_thread.start()
-        print("[STT] بدأ الاستماع المستمر في الخلفية...")
+        return True
 
     def stop_listening(self) -> None:
-        """إيقاف الاستماع المستمر والانتظار حتى ينتهي الخيط الخلفي."""
-        if not self._listening:
-            return
+        """إيقاف الاستماع المستمر والانتظار حتى ينتهي الخيط الخلفي بأمان."""
         self._stop_event.set()
-        self._listening = False
-        if self._bg_thread and self._bg_thread.is_alive():
+        if (
+            self._bg_thread is not None
+            and self._bg_thread.is_alive()
+            and self._bg_thread is not threading.current_thread()
+        ):
             self._bg_thread.join(timeout=3.0)
-        print("[STT] تم إيقاف الاستماع المستمر.")
+        self._listening = False
 
-    def get_result(self, block: bool = False, timeout: float = 1.0) -> Optional[STTResult]:
-        """
-        استرجاع أحدث نتيجة من القائمة الداخلية.
-
-        Parameters
-        ----------
-        block : bool
-            إذا True، انتظر حتى تتوفر نتيجة (مُقيَّد بـ timeout).
-        timeout : float
-            أقصى وقت انتظار بالثواني.
-
-        Returns
-        -------
-        STTResult أو None إذا لم تتوفر نتيجة.
-        """
+    def get_result(
+        self, block: bool = False, timeout: float = 1.0
+    ) -> Optional[STTResult]:
+        """استرجاع أحدث نتيجة من القائمة الداخلية."""
         try:
             return self._result_queue.get(block=block, timeout=timeout)
         except queue.Empty:
@@ -269,6 +242,15 @@ class ArabicSTT:
     # ------------------------------------------------------------------
     # الدوال الداخلية الخاصة
     # ------------------------------------------------------------------
+
+    def _emit_result(self, result: STTResult) -> None:
+        """إرسال النتيجة إلى الـ Queue و الـ Callback بأمان."""
+        self._result_queue.put(result)
+        if self.on_result is not None:
+            try:
+                self.on_result(result)
+            except Exception as exc:
+                print(f"[STT Warning] خطأ في on_result callback: {exc}")
 
     def _streaming_loop(self) -> None:
         """حلقة الاستماع المستمر التي تعمل في الخيط الخلفي."""
@@ -281,56 +263,44 @@ class ArabicSTT:
                     try:
                         audio = self._recognizer.listen(
                             source,
-                            timeout=1.0,            # وقت انتظار قصير لفحص stop_event
+                            timeout=1.0,
                             phrase_time_limit=self.phrase_time_limit,
                         )
+                        if self._stop_event.is_set():
+                            break
                         result = self._recognize(audio)
-                        self._result_queue.put(result)
-                        if self.on_result:
-                            self.on_result(result)
-
+                        self._emit_result(result)
                     except sr.WaitTimeoutError:
-                        # لم يُكتشَف كلام في هذه الدورة — تابع الاستماع
                         continue
 
         except OSError as exc:
-            err = STTResult.failure(f"[STT] تعذّر فتح الميكروفون: {exc}")
-            self._result_queue.put(err)
-            if self.on_result:
-                self.on_result(err)
+            self._emit_result(STTResult.failure(f"[STT] تعذّر فتح الميكروفون: {exc}"))
         except Exception as exc:
-            err = STTResult.failure(f"[STT] خطأ في خيط الاستماع: {exc}")
-            self._result_queue.put(err)
-            if self.on_result:
-                self.on_result(err)
+            self._emit_result(STTResult.failure(f"[STT] خطأ في خيط الاستماع: {exc}"))
         finally:
             self._listening = False
 
     def _recognize(self, audio: "sr.AudioData") -> STTResult:
-        """
-        إرسال بيانات الصوت إلى Google Speech Recognition (مجانية، بدون مفتاح)
-        وإرجاع النتيجة كـ STTResult.
+        """إرسال بيانات الصوت إلى Google STT وإرجاع النتيجة كـ STTResult."""
+        if not self.cloud_consent:
+            return STTResult.failure(
+                "[STT] يتطلب موافقة المستخدم أولاً لإرسال الصوت إلى Google STT."
+            )
 
-        لا يُرسَل أي صوت دون موافقة المستخدم (الموافقة ضمنية عند استدعاء
-        ``listen_once`` أو ``start_listening``).
-        """
         try:
-            # Google STT المجانية — ترجع dict عند show_all=True
             response = self._recognizer.recognize_google(
                 audio,
                 language=self.language,
                 show_all=True,
             )
 
-            # استخراج النص والثقة من الاستجابة
             if isinstance(response, dict) and "alternative" in response:
                 alternatives = response["alternative"]
                 if alternatives:
                     best = alternatives[0]
-                    text: str = best.get("transcript", "").strip()
+                    text: str = str(best.get("transcript", "")).strip()
                     confidence: float = float(best.get("confidence", 1.0))
                     if text:
-                        print(f"[STT] تم التعرف: «{text}» (ثقة: {confidence:.0%})")
                         return STTResult(text=text, confidence=confidence)
 
             return STTResult.failure("[STT] لم يتعرف النظام على الكلام — حاول مرة أخرى.")
@@ -341,8 +311,7 @@ class ArabicSTT:
             )
         except sr.RequestError as exc:
             return STTResult.failure(
-                f"[STT] تعذّر الاتصال بخدمة Google STT: {exc}\n"
-                "تأكد من اتصال الإنترنت."
+                f"[STT] تعذّر الاتصال بخدمة Google STT: {exc} (تأكد من الإنترنت)"
             )
         except Exception as exc:
             return STTResult.failure(f"[STT] خطأ أثناء التعرف: {exc}")
@@ -366,7 +335,8 @@ class ArabicSTT:
 if __name__ == "__main__":
     import time
 
-    print("=== Wesal AI — اختبار وحدة STT ===\n")
+    print("=== Wesal AI — اختبار وحدة STT ===")
+    print("تنبيه: سيتم إرسال الصوت إلى خدمة Google STT للتعرف عليه.\n")
 
     stt = ArabicSTT(
         language="ar-EG",
@@ -374,31 +344,27 @@ if __name__ == "__main__":
         pause_threshold=0.8,
         timeout=5.0,
         phrase_time_limit=10.0,
+        cloud_consent=True,
     )
 
-    # --- اختبار 1: استماع مفرد ---
     print("1. اختبار الاستماع المفرد (listen_once):")
-    result = stt.listen_once()
-    if result.success:
-        print(f"   النص   : {result.text}")
-        print(f"   الثقة  : {result.confidence:.0%}")
+    res = stt.listen_once()
+    if res.success:
+        print(f"   النص  : {res.text} ({res.confidence:.0%})")
     else:
-        print(f"   فشل    : {result.error}")
+        print(f"   فشل   : {res.error}")
 
-    print()
-
-    # --- اختبار 2: استماع مستمر لمدة 10 ثوانٍ ---
-    print("2. اختبار الاستماع المستمر لمدة 10 ثوانٍ:")
+    print("\n2. اختبار الاستماع المستمر لمدة 10 ثوانٍ:")
 
     def handle_result(r: STTResult) -> None:
         if r.success:
-            print(f"   [Streaming] {r.text}  ({r.confidence:.0%})")
+            print(f"   [Streaming] {r.text} ({r.confidence:.0%})")
         else:
             print(f"   [Streaming Error] {r.error}")
 
     stt.on_result = handle_result
-    stt.start_listening()
-    time.sleep(10)
-    stt.stop_listening()
+    if stt.start_listening():
+        time.sleep(10)
+        stt.stop_listening()
 
     print("\n=== انتهى الاختبار ===")
