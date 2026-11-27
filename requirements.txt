@@ -7,3 +7,5 @@ torch
 pygame
 pyttsx3
 edge-tts
+SpeechRecognition
+pyaudio
