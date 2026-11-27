@@ -3,29 +3,62 @@ import io
 import queue
 import threading
 import time
-import edge_tts
-import pygame
-import pyttsx3
+
+try:
+    import edge_tts
+    _EDGE_TTS_AVAILABLE = True
+except ImportError:
+    edge_tts = None  # type: ignore[assignment]
+    _EDGE_TTS_AVAILABLE = False
+
+try:
+    import pygame
+    _PYGAME_AVAILABLE = True
+except ImportError:
+    pygame = None  # type: ignore[assignment]
+    _PYGAME_AVAILABLE = False
+
+try:
+    import pyttsx3
+    _PYTTSX3_AVAILABLE = True
+except ImportError:
+    pyttsx3 = None  # type: ignore[assignment]
+    _PYTTSX3_AVAILABLE = False
 
 
 class ArabicTTS:
     """
     Non-blocking Arabic Text-to-Speech engine running on a background worker thread.
-    Supports Auto-Speak toggle mode and thread-safe offline fallback.
+    Supports Auto-Speak toggle mode, RAM-only Edge-TTS playback with timeout,
+    and thread-safe offline fallback.
     """
 
-    def __init__(self, voice: str = "ar-EG-SalmaNeural", auto_speak: bool = True):
+    def __init__(
+        self,
+        voice: str = "ar-EG-SalmaNeural",
+        auto_speak: bool = True,
+        edge_timeout: float = 5.0,
+    ):
         # Available Egyptian Arabic voices: "ar-EG-SalmaNeural" (Female), "ar-EG-ShakirNeural" (Male)
         self.voice = voice
         self.auto_speak = auto_speak
+        self.edge_timeout = edge_timeout
         self._queue: queue.Queue[str] = queue.Queue()
         self._running = True
         self._last_spoken_text = ""
         self._last_spoken_time = 0.0
+        self._mixer_ready = False
 
-        pygame.mixer.init()
+        if _PYGAME_AVAILABLE:
+            try:
+                pygame.mixer.init()
+                self._mixer_ready = True
+            except Exception as exc:
+                print(f"[Audio Warning] pygame mixer init failed ({exc}); using offline fallback.")
 
-        self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._worker_thread = threading.Thread(
+            target=self._worker_loop, daemon=True, name="ArabicTTS-Worker"
+        )
         self._worker_thread.start()
 
     def toggle_auto_speak(self) -> bool:
@@ -40,7 +73,7 @@ class ArabicTTS:
         Enqueue Arabic text for non-blocking playback.
         Does not speak if auto_speak is False unless force=True is passed.
         """
-        if not text or not text.strip():
+        if not self._running or not text or not text.strip():
             return
 
         if not self.auto_speak and not force:
@@ -59,6 +92,9 @@ class ArabicTTS:
 
     def _init_offline_engine(self):
         """Initialize pyttsx3 inside the worker thread and select an Arabic voice if installed."""
+        if not _PYTTSX3_AVAILABLE:
+            return None
+
         try:
             engine = pyttsx3.init()
             engine.setProperty("rate", 160)
@@ -69,7 +105,10 @@ class ArabicTTS:
                     arabic_voice_found = True
                     break
             if not arabic_voice_found:
-                print("[Audio Info] No offline Arabic Windows voice installed (install via Windows Speech Settings).")
+                print(
+                    "[Audio Info] No offline Arabic Windows voice installed "
+                    "(install via Windows Speech Settings)."
+                )
             return engine
         except Exception:
             return None
@@ -80,19 +119,27 @@ class ArabicTTS:
         asyncio.set_event_loop(loop)
         offline_engine = self._init_offline_engine()
 
-        while self._running:
-            try:
-                text = self._queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
+        try:
+            while self._running:
+                try:
+                    text = self._queue.get(timeout=0.2)
+                except queue.Empty:
+                    continue
 
-            try:
-                loop.run_until_complete(self._speak_edge(text))
-            except Exception as e:
-                print(f"[Audio Warning] Edge-TTS failed ({e}), switching to offline fallback...")
-                self._speak_fallback(text, offline_engine)
-            finally:
-                self._queue.task_done()
+                try:
+                    if _EDGE_TTS_AVAILABLE and self._mixer_ready:
+                        loop.run_until_complete(
+                            asyncio.wait_for(self._speak_edge(text), timeout=self.edge_timeout)
+                        )
+                    else:
+                        self._speak_fallback(text, offline_engine)
+                except Exception as exc:
+                    print(f"[Audio Warning] Edge-TTS failed ({exc}), switching to offline fallback...")
+                    self._speak_fallback(text, offline_engine)
+                finally:
+                    self._queue.task_done()
+        finally:
+            loop.close()
 
     async def _speak_edge(self, text: str):
         """Stream synthesized audio into memory (RAM) and play without disk I/O."""
@@ -103,12 +150,22 @@ class ArabicTTS:
             if chunk["type"] == "audio":
                 audio_bytes.write(chunk["data"])
 
+        if audio_bytes.tell() == 0:
+            raise RuntimeError("Empty audio stream received from Edge-TTS")
+
         audio_bytes.seek(0)
-        pygame.mixer.music.load(audio_bytes)
+        pygame.mixer.music.load(audio_bytes, "mp3")
         pygame.mixer.music.play()
 
-        while pygame.mixer.music.get_busy() and self._running:
-            time.sleep(0.05)
+        try:
+            while pygame.mixer.music.get_busy() and self._running:
+                time.sleep(0.05)
+        finally:
+            if hasattr(pygame.mixer.music, "unload"):
+                try:
+                    pygame.mixer.music.unload()
+                except Exception:
+                    pass
 
     def _speak_fallback(self, text: str, offline_engine):
         """Offline TTS fallback when internet connection or Edge-TTS is unavailable."""
@@ -117,39 +174,61 @@ class ArabicTTS:
                 offline_engine.say(text)
                 offline_engine.runAndWait()
                 return
-            except Exception as e:
-                print(f"[Audio Warning] Offline engine error: {e}")
+            except Exception as exc:
+                print(f"[Audio Warning] Offline engine error: {exc}")
         print(f"[TTS Fallback Output]: {text}")
 
     def stop(self, wait_for_queue: bool = True):
         """Safely terminate the background worker and release audio resources."""
+        if not self._running:
+            return
+
         if wait_for_queue:
             self._queue.join()
+
         self._running = False
-        self._worker_thread.join(timeout=1.0)
-        if pygame.mixer.get_init():
-            pygame.mixer.music.stop()
-            pygame.mixer.quit()
+
+        # Stop active playback first so the worker loop exits immediately
+        if self._mixer_ready and _PYGAME_AVAILABLE and pygame.mixer.get_init():
+            try:
+                pygame.mixer.music.stop()
+            except Exception:
+                pass
+
+        if self._worker_thread.is_alive() and self._worker_thread is not threading.current_thread():
+            self._worker_thread.join(timeout=2.0)
+
+        if self._mixer_ready and _PYGAME_AVAILABLE and pygame.mixer.get_init():
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+            self._mixer_ready = False
+
+    def __enter__(self) -> "ArabicTTS":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        self.stop(wait_for_queue=False)
+        return False
 
 
 if __name__ == "__main__":
-    tts = ArabicTTS(voice="ar-EG-SalmaNeural", auto_speak=True)
+    with ArabicTTS(voice="ar-EG-SalmaNeural", auto_speak=True) as tts:
+        print("1. Testing Auto-Speak mode...")
+        tts.speak("تم التعرف على كلمة سلام")
 
-    print("1. Testing Auto-Speak mode...")
-    tts.speak("تم التعرف على كلمة سلام")
+        print("Main thread remains unblocked...")
+        time.sleep(4)
 
-    print("Main thread remains unblocked...")
-    time.sleep(4)
+        print("\n2. Testing muted mode...")
+        tts.toggle_auto_speak()
+        tts.speak("لن يتم نطق هذه الجملة")
+        time.sleep(1)
 
-    print("\n2. Testing muted mode...")
-    tts.toggle_auto_speak()
-    tts.speak("لن يتم نطق هذه الجملة")
-    time.sleep(1)
+        print("\n3. Re-enabling Auto-Speak mode...")
+        tts.toggle_auto_speak()
+        tts.speak("هذه الجملة سيتم نطقها الآن")
 
-    print("\n3. Re-enabling Auto-Speak mode...")
-    tts.toggle_auto_speak()
-    tts.speak("هذه الجملة سيتم نطقها الآن")
-
-    # stop() now automatically waits for the queued sentence to finish speaking!
-    tts.stop(wait_for_queue=True)
+        tts.stop(wait_for_queue=True)
     print("Audio test completed successfully.")
