@@ -117,6 +117,7 @@ class HandExtractor:
     ):
         self._closed = False
         self.static_mode = static_mode
+        self.align_rotation = align_rotation
         self._last_timestamp_ms = -1
         self.use_legacy = hasattr(mp, "solutions")
 
