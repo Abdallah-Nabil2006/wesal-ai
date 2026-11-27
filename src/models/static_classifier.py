@@ -8,20 +8,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-
-def _normalize_hand_landmarks(pts: np.ndarray) -> np.ndarray:
-    """
-    تطبيع 21 نقطة 3D بنفس معادلة HandExtractor:
-    توسيط الكف حول الرسغ (النقطة 0) والقسمة على أكبر مسافة إقليدية 3D مع منع NaN/Inf.
-    """
-    pts = np.nan_to_num(pts, nan=0.0, posinf=0.0, neginf=0.0)
-    wrist = pts[:, 0:1, :]
-    centered = pts - wrist
-    dists = np.linalg.norm(centered, axis=2)
-    max_dists = np.max(dists, axis=1, keepdims=True)[:, :, np.newaxis]
-    max_dists = np.where(max_dists < 1e-8, 1.0, max_dists)
-    normalized = centered / max_dists
-    return np.nan_to_num(normalized, nan=0.0, posinf=0.0, neginf=0.0)
+MIN_AUG_SCALE_EPS = 1e-6
 
 
 def augment_landmarks(
@@ -31,53 +18,71 @@ def augment_landmarks(
     random_state: int | None = 42,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    توليد نسخ متنوعة هندسياً (دوران 3D، تغيير نسب الكف، وتشويش مفاصل)
-    مع إعادة التطبيع الهندسي الآمن لمنع NaN أو تشويه الإشارة.
+    توليد نسخ متنوعة هندسياً ضمن حدود آمنة (دوران 3D، تغيير مقياس، وضوضاء خفيفة)
+    مع إعادة تطبيع كل نسخة إلى 63 عنصر بنفس معادلة HandExtractor ومنع أي قيم NaN.
     """
-    if copies <= 0 or len(X) == 0:
-        return X.copy(), y.copy()
+    X_arr = np.asarray(X, dtype=np.float32)
+    y_arr = np.asarray(y)
+
+    if copies <= 0 or X_arr.size == 0:
+        return X_arr, y_arr
 
     rng = np.random.default_rng(random_state)
-    X_base = _normalize_hand_landmarks(X.reshape(-1, 21, 3)).reshape(-1, 63)
-    X_aug, y_aug = [X_base], [y]
+    X_aug, y_aug = [X_arr], [y_arr]
 
     for _ in range(copies):
-        pts = X_base.reshape(-1, 21, 3).copy()
+        pts = X_arr.reshape(-1, 21, 3).copy()
         n = len(pts)
 
-        # 1. دوران 3D آمن حول X و Y و Z (راديان)
+        # 1. دوران 3D آمن حول الرسغ ضمن حدود واقعية (حوالي ±12° إلى ±15°)
         ax = rng.uniform(-0.18, 0.18, size=(n, 1))
         ay = rng.uniform(-0.22, 0.22, size=(n, 1))
-        az = rng.uniform(-0.22, 0.22, size=(n, 1))
+        az = rng.uniform(-0.26, 0.26, size=(n, 1))
 
-        # دوران Z
+        # دوران حول Z
         x1 = pts[:, :, 0] * np.cos(az) - pts[:, :, 1] * np.sin(az)
         y1 = pts[:, :, 0] * np.sin(az) + pts[:, :, 1] * np.cos(az)
         pts[:, :, 0], pts[:, :, 1] = x1, y1
 
-        # دوران Y
+        # دوران حول Y
         x2 = pts[:, :, 0] * np.cos(ay) + pts[:, :, 2] * np.sin(ay)
         z2 = -pts[:, :, 0] * np.sin(ay) + pts[:, :, 2] * np.cos(ay)
         pts[:, :, 0], pts[:, :, 2] = x2, z2
 
-        # دوران X
+        # دوران حول X
         y3 = pts[:, :, 1] * np.cos(ax) - pts[:, :, 2] * np.sin(ax)
         z3 = pts[:, :, 1] * np.sin(ax) + pts[:, :, 2] * np.cos(ax)
         pts[:, :, 1], pts[:, :, 2] = y3, z3
 
-        # 2. تغيير نسب الكف والصوابع ضمن حدود واقعية (Scaling)
+        # 2. تغيير مقياس الكف ضمن حدود آمنة (Scaling)
         scale_xy = rng.uniform(0.92, 1.08, size=(n, 1, 2))
         pts[:, :, :2] *= scale_xy
 
-        # 3. تشويش دقيق للمفاصل + إزاحة عمق Z
-        pts[:, :, :2] += rng.normal(0, 0.010, size=(n, 21, 2))
-        pts[:, :, 2] += rng.normal(0, 0.015, size=(n, 21))
+        # 3. ضوضاء مفاصل خفيفة (Noise) مع إبقاء الرسغ ثابتاً
+        noise_xy = rng.normal(0.0, 0.010, size=(n, 21, 2))
+        noise_z = rng.normal(0.0, 0.015, size=(n, 21))
+        noise_xy[:, 0, :] = 0.0
+        noise_z[:, 0] = 0.0
+        pts[:, :, :2] += noise_xy
+        pts[:, :, 2] += noise_z
 
-        # 4. إعادة التطبيع الهندسي (توسيط الرسغ + القسمة على أكبر مسافة إقليدية)
-        pts = _normalize_hand_landmarks(pts)
+        # 4. إعادة التطبيع بنفس طريقة HandExtractor تماماً
+        centered = pts - pts[:, 0:1, :]
+        distances = np.linalg.norm(centered, axis=2)
+        scales = np.max(distances, axis=1, keepdims=True)
 
-        X_aug.append(pts.reshape(-1, 63))
-        y_aug.append(y)
+        invalid_mask = (~np.isfinite(scales[:, 0])) | (scales[:, 0] < MIN_AUG_SCALE_EPS)
+        safe_scales = np.where(invalid_mask[:, None], 1.0, scales)[:, :, None]
+
+        normalized = (centered / safe_scales).astype(np.float32)
+        flat = normalized.reshape(n, 63)
+
+        bad_rows = invalid_mask | (~np.all(np.isfinite(flat), axis=1))
+        if np.any(bad_rows):
+            flat[bad_rows] = X_arr[bad_rows]
+
+        X_aug.append(flat)
+        y_aug.append(y_arr)
 
     return np.vstack(X_aug), np.concatenate(y_aug)
 
