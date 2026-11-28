@@ -1,14 +1,127 @@
+from itertools import combinations
+
 import joblib
 import numpy as np
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import LabelEncoder, StandardScaler
 from sklearn.svm import SVC
 
+try:
+    from xgboost import XGBClassifier
+    _XGB_AVAILABLE = True
+except ImportError:
+    XGBClassifier = None  # type: ignore[assignment]
+    _XGB_AVAILABLE = False
+
 MIN_AUG_SCALE_EPS = 1e-6
+
+# ---------------------------------------------------------------------------
+# ثوابت هندسة الخصائص (63 خام + 15 زاوية مفاصل + 15 مسافة = 93 ميزة)
+# ---------------------------------------------------------------------------
+JOINT_TRIPLETS = [
+    (0, 1, 2), (1, 2, 3), (2, 3, 4),          # الإبهام
+    (0, 5, 6), (5, 6, 7), (6, 7, 8),          # السبابة
+    (0, 9, 10), (9, 10, 11), (10, 11, 12),    # الوسطى
+    (0, 13, 14), (13, 14, 15), (14, 15, 16),  # البنصر
+    (0, 17, 18), (17, 18, 19), (18, 19, 20),  # الخنصر
+]
+
+FINGERTIPS = [4, 8, 12, 16, 20]
+TIP_PAIRS = list(combinations(FINGERTIPS, 2))  # 10 أزواج
+
+
+class HandFeatureEngineer(BaseEstimator, TransformerMixin):
+    """يحوّل 63 إحداثي مطبّع إلى 93 ميزة (خام + 15 زاوية مفاصل + 15 مسافة)."""
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        X_arr = np.asarray(X, dtype=np.float32)
+        if X_arr.ndim == 1:
+            X_arr = X_arr.reshape(1, -1)
+
+        pts = X_arr.reshape(-1, 21, 3)
+
+        # 1) 15 زاوية مفاصل (Cosine Similarity في المدى [-1, 1])
+        angles = []
+        for a, b, c in JOINT_TRIPLETS:
+            v1 = pts[:, a, :] - pts[:, b, :]
+            v2 = pts[:, c, :] - pts[:, b, :]
+            denom = (np.linalg.norm(v1, axis=1) * np.linalg.norm(v2, axis=1)) + 1e-8
+            cos_val = np.clip(np.sum(v1 * v2, axis=1) / denom, -1.0, 1.0)
+            angles.append(cos_val[:, None])
+
+        # 2) 10 مسافات بين أطراف الأصابع
+        tip_dists = [
+            np.linalg.norm(pts[:, i, :] - pts[:, j, :], axis=1, keepdims=True)
+            for i, j in TIP_PAIRS
+        ]
+
+        # 3) 5 مسافات من أطراف الأصابع إلى الرسغ (النقطة 0)
+        wrist_dists = [
+            np.linalg.norm(pts[:, tip, :] - pts[:, 0, :], axis=1, keepdims=True)
+            for tip in FINGERTIPS
+        ]
+
+        return np.hstack([X_arr, *angles, *tip_dists, *wrist_dists]).astype(np.float32)
+
+
+class _EncodedXGBClassifier(BaseEstimator, ClassifierMixin):
+    """غلاف متوافق مع Scikit-learn لـ XGBClassifier يتعامل مع التصنيفات النصية داخلياً."""
+
+    def __init__(
+        self,
+        n_estimators: int = 250,
+        max_depth: int = 6,
+        learning_rate: float = 0.1,
+        subsample: float = 0.8,
+        colsample_bytree: float = 0.8,
+        tree_method: str = "hist",
+        random_state: int = 42,
+        n_jobs: int = -1,
+    ):
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.learning_rate = learning_rate
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.tree_method = tree_method
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+
+    def fit(self, X, y):
+        if not _XGB_AVAILABLE:
+            raise ImportError("مكتبة xgboost غير مثبتة. ثبّتها عبر: pip install xgboost")
+
+        self._encoder = LabelEncoder()
+        y_enc = self._encoder.fit_transform(y)
+        self.classes_ = self._encoder.classes_
+
+        self._estimator = XGBClassifier(
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            subsample=self.subsample,
+            colsample_bytree=self.colsample_bytree,
+            tree_method=self.tree_method,
+            random_state=self.random_state,
+            n_jobs=self.n_jobs,
+        )
+        self._estimator.fit(X, y_enc)
+        return self
+
+    def predict(self, X):
+        preds_enc = self._estimator.predict(X)
+        return self._encoder.inverse_transform(np.asarray(preds_enc, dtype=int))
+
+    def predict_proba(self, X):
+        return self._estimator.predict_proba(X)
 
 
 def augment_landmarks(
@@ -102,22 +215,40 @@ class StaticSignClassifier:
                 random_state=self.random_state,
             )
             self.model = Pipeline([
+                ("fe", HandFeatureEngineer()),
                 ("scaler", StandardScaler()),
                 ("classifier", CalibratedClassifierCV(base_svc, cv=2)),
             ])
         elif self.model_type == "rf":
             self.model = Pipeline([
+                ("fe", HandFeatureEngineer()),
                 ("scaler", StandardScaler()),
                 ("classifier", RandomForestClassifier(
-                    n_estimators=200,
-                    max_depth=16,
+                    n_estimators=250,
+                    max_depth=20,
                     class_weight="balanced",
                     random_state=self.random_state,
                     n_jobs=-1,
                 )),
             ])
+        elif self.model_type == "xgb":
+            if not _XGB_AVAILABLE:
+                raise ImportError("مكتبة xgboost غير مثبتة. ثبّتها عبر: pip install xgboost")
+            self.model = Pipeline([
+                ("fe", HandFeatureEngineer()),
+                ("classifier", _EncodedXGBClassifier(
+                    n_estimators=250,
+                    max_depth=6,
+                    learning_rate=0.1,
+                    subsample=0.8,
+                    colsample_bytree=0.8,
+                    tree_method="hist",
+                    random_state=self.random_state,
+                    n_jobs=-1,
+                )),
+            ])
         else:
-            raise ValueError("Unsupported model_type. Choose 'svm' or 'rf'.")
+            raise ValueError("Unsupported model_type. Choose 'rf', 'xgb', or 'svm'.")
 
     def train(self, X_train: np.ndarray, y_train: np.ndarray, copies: int = 1):
         X_train_aug, y_train_aug = augment_landmarks(
@@ -186,7 +317,7 @@ class StaticSignClassifier:
         y_train: np.ndarray,
         X_test: np.ndarray,
         y_test: np.ndarray,
-        model_types: tuple[str, ...] = ("rf", "svm"),
+        model_types: tuple[str, ...] = ("rf", "xgb"),
         copies: int = 1,
         random_state: int = 42,
     ) -> tuple["StaticSignClassifier", dict]:
@@ -197,6 +328,10 @@ class StaticSignClassifier:
         comparison = {}
 
         for m_type in model_types:
+            if m_type.lower() == "xgb" and not _XGB_AVAILABLE:
+                print("[Warning] تم تخطي XGBoost لأن مكتبة xgboost غير مثبتة.")
+                continue
+
             clf = StaticSignClassifier(model_type=m_type, random_state=random_state)
             clf.train(X_train, y_train, copies=copies)
             eval_summary = clf.evaluate_detailed(X_test, y_test)
@@ -205,6 +340,9 @@ class StaticSignClassifier:
                 best_acc = eval_summary["accuracy"]
                 best_model = clf
                 best_name = m_type
+
+        if best_model is None:
+            raise RuntimeError("لم يتم تدريب أي موديل بنجاح. تأكد من تمرير model_types صالحة.")
 
         return best_model, {
             "best_model": best_name.upper(),

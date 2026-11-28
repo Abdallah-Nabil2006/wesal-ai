@@ -128,6 +128,7 @@ def run_training_pipeline(
     data_dir: Path | str = DATA_DIR,
     model_path: Path | str = MODEL_PATH,
     summary_path: Path | str = SUMMARY_PATH,
+    model_types: tuple[str, ...] = ("rf", "xgb"),
     random_state: int = 42,
     aug_copies: int = 1,
     validate: bool = True,
@@ -145,7 +146,7 @@ def run_training_pipeline(
         y_train=y_train,
         X_test=X_test,
         y_test=y_test,
-        model_types=("rf", "svm"),
+        model_types=model_types,
         copies=aug_copies,
         random_state=random_state,
     )
@@ -164,6 +165,8 @@ def run_training_pipeline(
             "edge_trim": EDGE_TRIM,
             "max_per_subject": MAX_PER_SUBJECT,
             "min_per_letter": MIN_PER_LETTER,
+            "feature_engineering": "93 (63 raw + 15 joint angles + 15 distances)",
+            "model_types": list(model_types),
         },
         "dataset_split": {
             "total_samples": int(len(X)),
@@ -187,7 +190,6 @@ def run_training_pipeline(
     )
     print(f"[SAVED] Training summary -> {summary_path}")
     return summary_data
-
 
 if __name__ == "__main__":
     run_training_pipeline()
