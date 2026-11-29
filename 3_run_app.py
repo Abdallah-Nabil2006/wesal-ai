@@ -41,12 +41,12 @@ from src.audio.stt import ArabicSTT, STTResult
 # ---------------------------------------------------------------------------
 
 FOLDER_TO_ARABIC = {
-    "alef": "أ", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
+    "alef": "ا", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
     "haa": "ح", "khaa": "خ", "dal": "د", "thal": "ذ", "raa": "ر",
     "zay": "ز", "seen": "س", "sheen": "ش", "sad": "ص", "dad": "ض",
     "tah": "ط", "zah": "ظ", "ain": "ع", "ghain": "غ", "faa": "ف",
     "qaf": "ق", "kaf": "ك", "lam": "ل", "meem": "م", "noon": "ن",
-    "heh": "هـ", "waw": "و", "yaa": "ي",
+    "heh": "ه", "waw": "و", "yaa": "ي",
 }
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}

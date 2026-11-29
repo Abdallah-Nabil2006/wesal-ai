@@ -9,6 +9,3 @@ pyttsx3
 edge-tts
 SpeechRecognition
 pyaudio
-Pillow
-arabic-reshaper
-python-bidi
