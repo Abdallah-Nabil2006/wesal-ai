@@ -1,6 +1,7 @@
 ﻿numpy
 pandas
 scikit-learn
+xgboost
 opencv-python
 mediapipe==0.10.31
 torch
@@ -9,4 +10,6 @@ pyttsx3
 edge-tts
 SpeechRecognition
 pyaudio
-xgboost
+Pillow
+arabic-reshaper
+python-bidi
