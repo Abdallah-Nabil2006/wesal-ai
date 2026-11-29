@@ -35,6 +35,7 @@ from src.models.static_classifier import StaticSignClassifier
 from src.nlp.deduplicator import Deduplicator
 from src.audio.tts import ArabicTTS
 from src.audio.stt import ArabicSTT, STTResult
+from stability import LetterStabilizer
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +395,11 @@ def _create_app_window() -> None:
     cv2.resizeWindow(WINDOW_NAME, 960, 720)
 
 
+def _create_stability_controls() -> None:
+    cv2.createTrackbar("Confidence %", WINDOW_NAME, 65, 100, lambda _: None)
+    cv2.createTrackbar("Stable frames", WINDOW_NAME, 5, 30, lambda _: None)
+
+
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
     """Fit the camera frame inside the current window without stretching it."""
     rect = cv2.getWindowImageRect(WINDOW_NAME)
@@ -463,16 +469,14 @@ def run_realtime():
             stt = None
             stt_available = False
 
-        dedup = Deduplicator(
-            stability_threshold=15,
-            release_threshold=5,
-            confidence_threshold=0.65,
-        )
+        dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+        stabilizer = LetterStabilizer()
 
         cap = cv2.VideoCapture(0)
 
         try:
             _create_app_window()
+            _create_stability_controls()
             print("=" * 56)
             print("       Wesal AI — تواصل ثنائي الاتجاه")
             print("=" * 56)
@@ -490,6 +494,12 @@ def run_realtime():
                     break
 
                 frame = cv2.flip(frame, 1)
+                stabilizer.confidence_threshold = (
+                    cv2.getTrackbarPos("Confidence %", WINDOW_NAME) / 100.0
+                )
+                stabilizer.stable_frames = max(
+                    1, cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
+                )
 
                 # 1. استخراج ميزات اليد والتصنيف
                 features = extractor.extract_normalized(frame)
@@ -501,13 +511,18 @@ def run_realtime():
                 if features is not None:
                     pred_folder, conf = clf.predict_with_confidence(features)
                     arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
-                    dedup.update(arabic_char, conf)
+                    committed = stabilizer.update(arabic_char, conf)
+                    if committed is not None:
+                        dedup.update(committed, 1.0)
+                    elif conf < stabilizer.confidence_threshold:
+                        dedup.update(None)
 
-                    if conf >= 0.65:
+                    if conf >= stabilizer.confidence_threshold:
                         hand_status = "HAND DETECTED"
                     else:
                         hand_status = "UNCERTAIN"
                 else:
+                    stabilizer.reset()
                     dedup.update(None)
 
                 # 2. تحديث النص المتراكم ونطق الكلمة مرة واحدة عند اكتمالها بمسافة
@@ -561,6 +576,7 @@ def run_realtime():
 
                 elif key == ord("c"):
                     dedup.clear()
+                    stabilizer.reset()
                     last_printed_text = ""
                     prev_text = ""
                     state.set_sign_text("")
