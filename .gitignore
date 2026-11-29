@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .vscode/
 .idea/
+.vs/
 *.mp4
 *.avi
 *.mov
