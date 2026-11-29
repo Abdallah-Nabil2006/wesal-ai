@@ -95,7 +95,8 @@ def test_app_window_is_resizable_and_keeps_aspect_ratio(monkeypatch):
 
 def test_letterbox_preserves_camera_aspect_ratio(monkeypatch):
     app_mod = importlib.import_module("3_run_app")
-    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    # نستخدم قيمة غير الصفر (255) عشان نتأكد إن الأشرطة السوداء في مكانها الصح فعلاً
+    frame = np.full((480, 640, 3), 255, dtype=np.uint8)
     monkeypatch.setattr(
         app_mod.cv2,
         "getWindowImageRect",
@@ -105,5 +106,59 @@ def test_letterbox_preserves_camera_aspect_ratio(monkeypatch):
     result = app_mod._letterbox_for_window(frame)
 
     assert result.shape == (1080, 1920, 3)
-    assert np.all(result[:270, :] == 0)
-    assert np.all(result[810:, :] == 0)
+    # 4:3 داخل 16:9 => أشرطة سوداء يمين وشمال بعرض 240 بيكسل
+    assert np.all(result[:, :240] == 0)
+    assert np.all(result[:, 1680:] == 0)
+    assert np.all(result[:, 240:1680] == 255)
+
+
+def test_realtime_overlay_empty_arabic_text_does_not_show_fallback(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    rendered_text = []
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, *args, **kwargs: rendered_text.append(text) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((480, 640, 3), dtype=np.uint8),
+        hand_status="NO HAND",
+        prediction="",
+        confidence=0.0,
+        text_sequence="",
+        arabic_text="",
+        tts_active=False,
+        stt_active=False,
+        has_stt_text=False,
+        stt_has_error=False,
+    )
+
+    assert "TEXT: --" in rendered_text
+    assert not any("FALLBACK" in text for text in rendered_text)
+
+
+def test_realtime_overlay_uses_fallback_when_arabic_rendering_unavailable(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    rendered_text = []
+    monkeypatch.setattr(app_mod, "_ARABIC_RENDERING_AVAILABLE", False)
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, *args, **kwargs: rendered_text.append(text) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((480, 640, 3), dtype=np.uint8),
+        hand_status="HAND DETECTED",
+        prediction="alef",
+        confidence=0.90,
+        text_sequence="alef baa",
+        arabic_text="اب",
+        tts_active=True,
+        stt_active=False,
+        has_stt_text=False,
+        stt_has_error=False,
+    )
+
+    assert any("TEXT (FALLBACK): alef baa" in text for text in rendered_text)
