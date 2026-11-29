@@ -16,6 +16,18 @@
 import os
 import threading
 import cv2
+import numpy as np
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    import arabic_reshaper
+    from bidi.algorithm import get_display
+    _ARABIC_RENDERING_AVAILABLE = True
+except ImportError:
+    Image = ImageDraw = ImageFont = None
+    arabic_reshaper = None
+    get_display = None
+    _ARABIC_RENDERING_AVAILABLE = False
 
 from src.vision.hand_extractor import HandExtractor
 from src.models.static_classifier import StaticSignClassifier
@@ -38,6 +50,7 @@ FOLDER_TO_ARABIC = {
 }
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
+WINDOW_NAME = "Wesal AI | Live Sign Language"
 
 
 # ---------------------------------------------------------------------------
@@ -104,52 +117,301 @@ def _make_stt_callback(state: AppState):
 
 
 # ---------------------------------------------------------------------------
-# رسم شريط المعلومات الصوتية على الإطار (ASCII فقط لتجنب علامات ??? في OpenCV)
+# واجهة OpenCV (نصوص ASCII لتجنب ظهور الحروف العربية كعلامات استفهام)
 # ---------------------------------------------------------------------------
 
-def _draw_audio_overlay(
+def _fit_overlay_text(
+    text: str,
+    max_width: int,
+    font_scale: float,
+    thickness: int,
+    from_end: bool = False,
+) -> str:
+    """Keep overlay text within the frame while preserving useful context."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    if cv2.getTextSize(text, font, font_scale, thickness)[0][0] <= max_width:
+        return text
+
+    ellipsis = "..."
+    prefix = ""
+    if from_end and ": " in text:
+        label, text = text.split(": ", 1)
+        prefix = label + ": "
+        prefix_width = cv2.getTextSize(prefix, font, font_scale, thickness)[0][0]
+        max_width -= prefix_width
+        if max_width <= cv2.getTextSize(ellipsis, font, font_scale, thickness)[0][0]:
+            return _fit_overlay_text(
+                prefix, max_width + prefix_width, font_scale, thickness
+            )
+
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        candidate = (
+            ellipsis + text[-middle:]
+            if from_end
+            else text[:middle] + ellipsis
+        )
+        if cv2.getTextSize(candidate, font, font_scale, thickness)[0][0] <= max_width:
+            low = middle
+        else:
+            high = middle - 1
+
+    if low == 0:
+        fitted = ellipsis
+    else:
+        fitted = ellipsis + text[-low:] if from_end else text[:low] + ellipsis
+    return prefix + fitted
+
+
+def _draw_arabic_text(
     frame,
+    text: str,
+    box_left: int,
+    box_top: int,
+    box_right: int,
+    box_bottom: int,
+) -> bool:
+    """Render shaped Arabic text with Pillow, or return False when unavailable."""
+    if not _ARABIC_RENDERING_AVAILABLE or not text:
+        return False
+
+    box_width = max(1, box_right - box_left)
+    box_height = max(1, box_bottom - box_top)
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(image)
+
+    font_size = max(18, round(box_height * 0.52))
+    font = None
+    for font_path in (
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ):
+        if os.path.isfile(font_path):
+            try:
+                font = ImageFont.truetype(font_path, font_size)
+                break
+            except OSError:
+                continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    reshaped = arabic_reshaper.reshape(text)
+    display_text = get_display(reshaped)
+
+    while font_size > 12:
+        bbox = draw.textbbox((0, 0), display_text, font=font)
+        text_width = bbox[2] - bbox[0]
+        if text_width <= box_width:
+            break
+        font_size -= 2
+        if font is not None:
+            try:
+                font = ImageFont.truetype(font.path, font_size)
+            except (AttributeError, OSError):
+                font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), display_text, font=font)
+    text_width = bbox[2] - bbox[0]
+    text_height = bbox[3] - bbox[1]
+    x = box_right - text_width - 8
+    y = box_top + max(0, (box_height - text_height) // 2)
+    draw.text((x, y), display_text, font=font, fill=(245, 248, 250))
+
+    rendered = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    frame[:] = rendered
+    return True
+
+
+def _draw_realtime_overlay(
+    frame,
+    hand_status: str,
+    prediction: str,
+    confidence: float,
+    text_sequence: str,
+    arabic_text: str,
+    tts_active: bool,
     stt_active: bool,
     has_stt_text: bool,
     stt_has_error: bool,
 ) -> None:
-    """يرسم شريط حالة الصوت أسفل الإطار بنصوص ASCII واضحة."""
+    """Draw readable, resolution-aware status panels using OpenCV-safe text."""
     h, w = frame.shape[:2]
+    scale = max(0.55, min(1.0, w / 960.0, h / 540.0))
+    font_scale = max(0.42, 0.64 * scale)
+    thickness = max(1, round(scale * 2))
+    margin = max(8, round(14 * scale))
+    top_height = min(h, round(122 * scale))
+    bottom_height = min(max(0, h - top_height), round(116 * scale))
+    for y1, y2 in ((0, top_height), (h - bottom_height, h)):
+        if y2 > y1:
+            panel = frame[y1:y2, :]
+            overlay = panel.copy()
+            cv2.rectangle(
+                overlay, (0, 0), (w - 1, y2 - y1 - 1), (34, 20, 13), -1
+            )
+            cv2.addWeighted(overlay, 0.84, panel, 0.16, 0, panel)
 
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (0, h - 80), (w, h), (20, 20, 20), -1)
-    cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    content_x = margin + round(12 * scale)
 
-    # السطر 1: حالة الميكروفون
-    stt_label = "STT: ON  [S: OFF]" if stt_active else "STT: OFF [S: ON]"
-    stt_color = (0, 220, 0) if stt_active else (140, 140, 140)
-    cv2.putText(
-        frame, stt_label, (10, h - 55),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.55, stt_color, 1,
+    def put_line(
+        text: str,
+        y: int,
+        color: tuple,
+        from_end: bool = False,
+        x: int | None = None,
+    ):
+        x = content_x if x is None else x
+        max_width = max(1, w - x - margin)
+        visible_text = _fit_overlay_text(
+            text, max_width, font_scale, thickness, from_end=from_end
+        )
+        cv2.putText(
+            frame, visible_text, (x, max(1, min(h - 1, y))),
+            font, font_scale, color, thickness, cv2.LINE_AA,
+        )
+
+    accent_x = margin
+    cv2.line(
+        frame,
+        (accent_x, round(12 * scale)),
+        (accent_x, min(top_height - 2, round(108 * scale))),
+        (230, 202, 48),
+        max(3, round(5 * scale)),
+    )
+    title_y = round(25 * scale)
+    put_line("WESAL AI", title_y, (245, 248, 250))
+    live_width = cv2.getTextSize("LIVE", font, font_scale, thickness)[0][0]
+    live_x = max(content_x, w - margin - live_width)
+    cv2.circle(
+        frame,
+        (max(content_x, live_x - round(10 * scale)), title_y - round(5 * scale)),
+        max(3, round(4 * scale)),
+        (116, 218, 91),
+        -1,
+    )
+    put_line("LIVE", title_y, (116, 218, 91), x=live_x)
+    status_colors = {
+        "HAND DETECTED": (116, 218, 91),
+        "UNCERTAIN": (40, 174, 255),
+        "NO HAND": (95, 95, 242),
+    }
+    status_y = round(51 * scale)
+    status_color = status_colors.get(hand_status, (235, 240, 245))
+    cv2.circle(
+        frame,
+        (content_x + round(4 * scale), status_y - round(5 * scale)),
+        max(3, round(4 * scale)),
+        status_color,
+        -1,
+    )
+    put_line(
+        hand_status,
+        status_y,
+        status_color,
+        x=content_x + round(13 * scale),
     )
 
-    # السطر 2: حالة آخر جملة أو خطأ (النص العربي يُطبع كاملاً في الـ Terminal)
+    confidence = max(0.0, min(1.0, confidence))
+    prediction_line = (
+        f"SIGN: {prediction.upper()} | CONFIDENCE: {confidence:.0%}"
+        if prediction
+        else "SIGN: -- | CONFIDENCE: --"
+    )
+    put_line(prediction_line, round(77 * scale), (235, 240, 245))
+
+    bar_left = content_x
+    bar_right = max(bar_left + 1, w - margin)
+    bar_y = max(1, min(top_height - 1, round(92 * scale)))
+    bar_height = max(2, round(6 * scale))
+    cv2.rectangle(
+        frame, (bar_left, max(0, bar_y - bar_height)), (bar_right, bar_y),
+        (85, 90, 98), -1,
+    )
+    fill_right = bar_left + round((bar_right - bar_left) * confidence)
+    if fill_right > bar_left:
+        bar_color = (70, 220, 110) if confidence >= 0.65 else (0, 175, 255)
+        cv2.rectangle(
+            frame, (bar_left, max(0, bar_y - bar_height)), (fill_right, bar_y),
+            bar_color, -1,
+        )
+
+    # OpenCV's Hershey fonts do not shape Arabic; show readable letter names.
+    bottom_top = h - bottom_height
+    text_y = min(h - 1, bottom_top + round(19 * scale))
+    audio_y = min(h - 1, bottom_top + round(43 * scale))
+    command_y = min(h - 1, bottom_top + round(67 * scale))
+    text_box_left = content_x
+    text_box_right = w - margin
+    text_box_bottom = min(h - 1, bottom_top + bottom_height)
+    arabic_rendered = _draw_arabic_text(
+        frame,
+        arabic_text,
+        text_box_left,
+        text_y - round(20 * scale),
+        text_box_right,
+        text_box_bottom,
+    )
+    if not arabic_rendered:
+        text_line = f"TEXT (LETTER-NAME FALLBACK): {text_sequence or '--'}"
+        put_line(text_line, text_y, (255, 220, 80), from_end=True)
+
     if stt_has_error:
-        status_line = "Speaker: STT Error (check console)"
+        speaker_state = "STT ERROR"
         status_color = (0, 140, 255)
     elif has_stt_text:
-        status_line = "Speaker: Arabic text in console [R: Read]"
-        status_color = (0, 255, 255)
+        speaker_state = "SPEECH TEXT READY"
+        status_color = (0, 220, 220)
     else:
-        status_line = "Speaker: Waiting..."
+        speaker_state = "SPEECH WAITING"
         status_color = (180, 180, 180)
 
-    cv2.putText(
-        frame, status_line, (10, h - 30),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.52, status_color, 1,
+    put_line(
+        f"TTS: {'ON' if tts_active else 'OFF'} | "
+        f"STT: {'ON' if stt_active else 'OFF'} | {speaker_state}",
+        audio_y,
+        status_color,
+    )
+    put_line(
+        "Q: QUIT | C: CLEAR | SPACE: WORD | BACKSPACE: DELETE",
+        command_y,
+        (190, 195, 205),
+    )
+    put_line(
+        "T: TTS | S: MICROPHONE | R: READ",
+        min(h - 1, command_y + round(20 * scale)),
+        (190, 195, 205),
     )
 
-    # السطر 3: اختصارات التحكم
-    cv2.putText(
-        frame, "Q:Quit  C:Clear  Space:Word  T:TTS  S:STT  R:Read",
-        (10, h - 8),
-        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (180, 180, 180), 1,
+
+def _create_app_window() -> None:
+    """Create a resizable window without enabling fullscreen mode."""
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, 960, 720)
+
+
+def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
+    """Fit the camera frame inside the current window without stretching it."""
+    rect = cv2.getWindowImageRect(WINDOW_NAME)
+    _, _, window_width, window_height = rect
+    if window_width <= 0 or window_height <= 0:
+        return frame
+
+    frame_height, frame_width = frame.shape[:2]
+    scale = min(window_width / frame_width, window_height / frame_height)
+    new_width = max(1, round(frame_width * scale))
+    new_height = max(1, round(frame_height * scale))
+    resized = cv2.resize(
+        frame, (new_width, new_height), interpolation=cv2.INTER_AREA
     )
+
+    canvas = np.zeros((window_height, window_width, 3), dtype=np.uint8)
+    left = (window_width - new_width) // 2
+    top = (window_height - new_height) // 2
+    canvas[top:top + new_height, left:left + new_width] = resized
+    return canvas
 
 
 # ---------------------------------------------------------------------------
@@ -208,11 +470,12 @@ def run_realtime():
         cap = cv2.VideoCapture(0)
 
         try:
+            _create_app_window()
             print("=" * 56)
             print("       Wesal AI — تواصل ثنائي الاتجاه")
             print("=" * 56)
             print("Q: خروج | C: مسح | Space: مسافة ونطق الكلمة | Backspace: حذف")
-            print("T: تشغيل/إيقاف TTS | S: تشغيل/إيقاف STT (Google STT) | R: نطق STT")
+            print("T: TTS | S: STT | R: قراءة STT")
             print("=" * 56)
 
             last_printed_text = ""
@@ -229,8 +492,9 @@ def run_realtime():
                 # 1. استخراج ميزات اليد والتصنيف
                 features = extractor.extract_normalized(frame)
 
-                display_text = "No Hand"
-                color = (0, 0, 255)
+                hand_status = "NO HAND"
+                pred_folder = ""
+                conf = 0.0
 
                 if features is not None:
                     pred_folder, conf = clf.predict_with_confidence(features)
@@ -238,11 +502,9 @@ def run_realtime():
                     dedup.update(arabic_char, conf)
 
                     if conf >= 0.65:
-                        display_text = f"{pred_folder.upper()} ({conf * 100:.0f}%)"
-                        color = (0, 255, 0)
+                        hand_status = "HAND DETECTED"
                     else:
-                        display_text = f"Uncertain ({conf * 100:.0f}%)"
-                        color = (0, 165, 255)
+                        hand_status = "UNCERTAIN"
                 else:
                     dedup.update(None)
 
@@ -272,32 +534,22 @@ def run_realtime():
                     ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
                 )
 
-                cv2.putText(
-                    frame, f"Live: {display_text}",
-                    (15, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.1, color, 3,
-                )
-                cv2.putText(
-                    frame, f"Seq: {english_seq}",
-                    (15, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2,
-                )
-
                 tts_on = bool(tts and tts.auto_speak)
-                tts_state = "TTS: ON" if tts_on else "TTS: OFF"
-                tts_color = (0, 200, 0) if tts_on else (140, 140, 140)
-                cv2.putText(
-                    frame, tts_state,
-                    (15, 130), cv2.FONT_HERSHEY_SIMPLEX, 0.6, tts_color, 2,
-                )
-
                 stt_active = bool(stt and stt.is_listening)
-                _draw_audio_overlay(
+                _draw_realtime_overlay(
                     frame,
+                    hand_status=hand_status,
+                    prediction=pred_folder,
+                    confidence=conf,
+                    text_sequence=english_seq,
+                    arabic_text=current_text,
+                    tts_active=tts_on,
                     stt_active=stt_active,
                     has_stt_text=bool(stt_text),
                     stt_has_error=stt_has_error,
                 )
 
-                cv2.imshow("Wesal AI - Bidirectional", frame)
+                cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
 
                 # 4. معالجة مفاتيح لوحة المفاتيح
                 key = cv2.waitKey(1) & 0xFF

@@ -610,6 +610,8 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
     monkeypatch.setattr(app_mod, "HandExtractor", lambda **kwargs: _FakeExtractor())
     monkeypatch.setattr(app_mod.cv2, "VideoCapture", lambda src: _FakeCapture())
     monkeypatch.setattr(app_mod.cv2, "flip", lambda frame, code: frame)
+    monkeypatch.setattr(app_mod.cv2, "namedWindow", lambda *args: None)
+    monkeypatch.setattr(app_mod.cv2, "resizeWindow", lambda *args: None)
     monkeypatch.setattr(
         app_mod.cv2,
         "destroyAllWindows",
