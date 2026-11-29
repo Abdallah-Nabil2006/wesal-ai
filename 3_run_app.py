@@ -14,6 +14,7 @@
 """
 
 import os
+from functools import lru_cache
 import threading
 import cv2
 import numpy as np
@@ -164,6 +165,22 @@ def _fit_overlay_text(
     return prefix + fitted
 
 
+@lru_cache(maxsize=16)
+def _load_arabic_font(font_size: int):
+    """تحميل الخط العربي مرة واحدة وتخزينه في الذاكرة لتجنب بطء الـ FPS."""
+    for font_path in (
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ):
+        if os.path.isfile(font_path):
+            try:
+                return ImageFont.truetype(font_path, font_size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
 def _draw_arabic_text(
     frame,
     text: str,
@@ -172,55 +189,41 @@ def _draw_arabic_text(
     box_right: int,
     box_bottom: int,
 ) -> bool:
-    """Render shaped Arabic text with Pillow, or return False when unavailable."""
+    """يرسم النص العربي على منطقة الصندوق فقط (ROI) بأداء عالٍ."""
     if not _ARABIC_RENDERING_AVAILABLE or not text:
         return False
 
-    box_width = max(1, box_right - box_left)
-    box_height = max(1, box_bottom - box_top)
-    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    h, w = frame.shape[:2]
+    x1, y1 = max(0, box_left), max(0, box_top)
+    x2, y2 = min(w, box_right), min(h, box_bottom)
+    box_width = x2 - x1
+    box_height = y2 - y1
+    if box_width <= 1 or box_height <= 1:
+        return False
+
+    roi = frame[y1:y2, x1:x2]
+    image = Image.fromarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
     draw = ImageDraw.Draw(image)
 
-    font_size = max(18, round(box_height * 0.52))
-    font = None
-    for font_path in (
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-    ):
-        if os.path.isfile(font_path):
-            try:
-                font = ImageFont.truetype(font_path, font_size)
-                break
-            except OSError:
-                continue
-    if font is None:
-        font = ImageFont.load_default()
-
-    reshaped = arabic_reshaper.reshape(text)
-    display_text = get_display(reshaped)
+    display_text = get_display(arabic_reshaper.reshape(text))
+    font_size = max(18, round(box_height * 0.62))
+    font = _load_arabic_font(font_size)
 
     while font_size > 12:
         bbox = draw.textbbox((0, 0), display_text, font=font)
-        text_width = bbox[2] - bbox[0]
-        if text_width <= box_width:
+        if (bbox[2] - bbox[0]) <= box_width - 12:
             break
         font_size -= 2
-        if font is not None:
-            try:
-                font = ImageFont.truetype(font.path, font_size)
-            except (AttributeError, OSError):
-                font = ImageFont.load_default()
+        font = _load_arabic_font(font_size)
 
     bbox = draw.textbbox((0, 0), display_text, font=font)
-    text_width = bbox[2] - bbox[0]
-    text_height = bbox[3] - bbox[1]
-    x = box_right - text_width - 8
-    y = box_top + max(0, (box_height - text_height) // 2)
-    draw.text((x, y), display_text, font=font, fill=(245, 248, 250))
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+    tx = max(4, box_width - text_w - 8)
+    ty = max(0, (box_height - text_h) // 2 - bbox[1])
+    draw.text((tx, ty), display_text, font=font, fill=(245, 248, 250))
 
-    rendered = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
-    frame[:] = rendered
+    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
     return True
 
 
@@ -243,7 +246,7 @@ def _draw_realtime_overlay(
     thickness = max(1, round(scale * 2))
     margin = max(8, round(14 * scale))
     top_height = min(h, round(122 * scale))
-    bottom_height = min(max(0, h - top_height), round(116 * scale))
+    bottom_height = min(max(0, h - top_height), round(136 * scale))
     for y1, y2 in ((0, top_height), (h - bottom_height, h)):
         if y2 > y1:
             panel = frame[y1:y2, :]
@@ -340,23 +343,22 @@ def _draw_realtime_overlay(
 
     # OpenCV's Hershey fonts do not shape Arabic; show readable letter names.
     bottom_top = h - bottom_height
-    text_y = min(h - 1, bottom_top + round(19 * scale))
-    audio_y = min(h - 1, bottom_top + round(43 * scale))
-    command_y = min(h - 1, bottom_top + round(67 * scale))
-    text_box_left = content_x
-    text_box_right = w - margin
-    text_box_bottom = min(h - 1, bottom_top + bottom_height)
-    arabic_rendered = _draw_arabic_text(
-        frame,
-        arabic_text,
-        text_box_left,
-        text_y - round(20 * scale),
-        text_box_right,
-        text_box_bottom,
-    )
-    if not arabic_rendered:
-        text_line = f"TEXT (LETTER-NAME FALLBACK): {text_sequence or '--'}"
-        put_line(text_line, text_y, (255, 220, 80), from_end=True)
+    text_box_top = bottom_top + round(4 * scale)
+    text_box_bottom = bottom_top + round(48 * scale)
+    audio_y = min(h - 1, bottom_top + round(72 * scale))
+    command_y = min(h - 1, bottom_top + round(96 * scale))
+
+    if not arabic_text:
+        put_line("TEXT: --", bottom_top + round(30 * scale), (190, 195, 205))
+    elif not _draw_arabic_text(
+        frame, arabic_text, content_x, text_box_top, w - margin, text_box_bottom
+    ):
+        put_line(
+            f"TEXT (FALLBACK): {text_sequence or '--'}",
+            bottom_top + round(30 * scale),
+            (255, 220, 80),
+            from_end=True,
+        )
 
     if stt_has_error:
         speaker_state = "STT ERROR"
@@ -380,8 +382,8 @@ def _draw_realtime_overlay(
         (190, 195, 205),
     )
     put_line(
-        "T: TTS | S: MICROPHONE | R: READ",
-        min(h - 1, command_y + round(20 * scale)),
+        "T: AUTOTTS | S: MICROPHONE | R: SPEAK SIGN",
+        min(h - 1, command_y + round(22 * scale)),
         (190, 195, 205),
     )
 
@@ -593,17 +595,16 @@ def run_realtime():
                             print("\n[STT] بدأ الاستماع من الميكروفون (Google STT)...")
 
                 elif key == ord("r"):
-                    latest_stt, _, _ = state.get_stt_snapshot()
-                    if tts and latest_stt:
-                        tts.speak(latest_stt, force=True)
-                        print(f"\n[TTS] ينطق: {latest_stt}")
-                    elif not latest_stt:
-                        print("\n[Info] لا توجد جملة STT لنطقها بعد.")
+                    sign_sentence = dedup.get_text().strip()
+                    if tts and sign_sentence:
+                        tts.speak(sign_sentence, force=True)
+                        print(f"\n[TTS] ينطق الإشارة: {sign_sentence}")
+                    elif not sign_sentence:
+                        print("\n[Info] لا يوجد نص إشارة لنطقه بعد.")
 
         finally:
             # 5. إغلاق آمن ومضمون لجميع الموارد
             print("\n[App] جارٍ الإغلاق...")
-
             if stt is not None:
                 try:
                     stt.stop_listening()
