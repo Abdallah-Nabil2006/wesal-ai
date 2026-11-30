@@ -13,8 +13,9 @@
   R           — قراءة آخر جملة STT بالصوت (TTS)
 """
 
-import os
+from dataclasses import dataclass
 from functools import lru_cache
+import os
 import threading
 import cv2
 import numpy as np
@@ -38,8 +39,12 @@ from src.audio.stt import ArabicSTT, STTResult
 
 
 # ---------------------------------------------------------------------------
-# تحويل أسماء المجلدات ↔ الحروف العربية (28 حرفاً)
+# المسارات والثوابت الأساسية
 # ---------------------------------------------------------------------------
+
+MODEL_PATH = os.path.join("saved_models", "letters_model.pkl")
+HAND_LANDMARKER_PATH = os.path.join("saved_models", "hand_landmarker.task")
+TRAIN_COMMAND = "python 2_train_model.py"
 
 FOLDER_TO_ARABIC = {
     "alef": "ا", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
@@ -52,6 +57,98 @@ FOLDER_TO_ARABIC = {
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
 WINDOW_NAME = "Wesal AI | Live Sign Language"
+
+
+# ---------------------------------------------------------------------------
+# شاشة / تقرير حالة المكونات قبل التشغيل
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ReadinessReport:
+    """ملخص حالة المكونات المطلوبة لتشغيل Wesal AI."""
+    model_ready: bool
+    hand_landmarker_ready: bool
+    camera_ready: bool
+    nlp_ready: bool
+    audio_ready: bool
+    messages: list[str]
+
+    @property
+    def can_run(self) -> bool:
+        return self.model_ready and self.hand_landmarker_ready and self.camera_ready
+
+
+def check_system_readiness(
+    model_path: str = MODEL_PATH,
+    landmarker_path: str = HAND_LANDMARKER_PATH,
+    camera_index: int = 0,
+    probe_camera: bool = True,
+) -> ReadinessReport:
+    """يفحص جاهزية الموديل، MediaPipe، الكاميرا، NLP، وAudio ويعرض تقريراً واضحاً."""
+    messages: list[str] = []
+
+    model_ready = os.path.isfile(model_path)
+    if model_ready:
+        messages.append(f"[OK] نموذج الحروف موجود: {model_path}")
+    else:
+        messages.append(f"[MISSING] نموذج الحروف غير موجود ({model_path}).")
+        messages.append(f"          شغّل الأمر التالي أولاً لتدريب وحفظ النموذج: {TRAIN_COMMAND}")
+
+    hand_landmarker_ready = os.path.isfile(landmarker_path)
+    if hand_landmarker_ready:
+        messages.append(f"[OK] نموذج MediaPipe موجود: {landmarker_path}")
+    else:
+        messages.append(f"[WARNING] نموذج MediaPipe غير موجود ({landmarker_path}).")
+
+    nlp_ready = Deduplicator is not None
+    messages.append(
+        "[OK] خدمة NLP (إزالة التكرار وتشكيل النص) جاهزة."
+        if nlp_ready
+        else "[WARNING] خدمة NLP غير متاحة."
+    )
+
+    audio_ready = (ArabicTTS is not None) or (ArabicSTT is not None)
+    messages.append(
+        "[OK] وحدات الصوت (TTS / STT) متاحة للتهيئة."
+        if audio_ready
+        else "[WARNING] وحدات الصوت غير متاحة."
+    )
+
+    camera_ready = False
+    if probe_camera:
+        cap = cv2.VideoCapture(camera_index)
+        try:
+            if cap.isOpened():
+                ret, _ = cap.read()
+                camera_ready = bool(ret)
+        finally:
+            cap.release()
+
+        if camera_ready:
+            messages.append(f"[OK] الكاميرا (index={camera_index}) جاهزة وتعمل.")
+        else:
+            messages.append(f"[ERROR] تعذر فتح الكاميرا أو قراءة صورة منها (index={camera_index}).")
+    else:
+        camera_ready = True
+
+    return ReadinessReport(
+        model_ready=model_ready,
+        hand_landmarker_ready=hand_landmarker_ready,
+        camera_ready=camera_ready,
+        nlp_ready=nlp_ready,
+        audio_ready=audio_ready,
+        messages=messages,
+    )
+
+
+def print_readiness_screen(report: ReadinessReport) -> None:
+    """يطبع شاشة حالة واضحة للمستخدم العربي في الطرفية."""
+    print("\n" + "=" * 62)
+    print("         Wesal AI — شاشة فحص جاهزية النظام (System Status)")
+    print("=" * 62)
+    for line in report.messages:
+        print(f"  {line}")
+    print("=" * 62)
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +215,7 @@ def _make_stt_callback(state: AppState):
 
 
 # ---------------------------------------------------------------------------
-# واجهة OpenCV (نصوص ASCII لتجنب ظهور الحروف العربية كعلامات استفهام)
+# واجهة OpenCV
 # ---------------------------------------------------------------------------
 
 def _fit_overlay_text(
@@ -303,18 +400,18 @@ def _draw_realtime_overlay(
         "NO HAND": (95, 95, 242),
     }
     status_y = round(51 * scale)
-    status_color = status_colors.get(hand_status, (235, 240, 245))
+    hand_color = status_colors.get(hand_status, (235, 240, 245))
     cv2.circle(
         frame,
         (content_x + round(4 * scale), status_y - round(5 * scale)),
         max(3, round(4 * scale)),
-        status_color,
+        hand_color,
         -1,
     )
     put_line(
         hand_status,
         status_y,
-        status_color,
+        hand_color,
         x=content_x + round(13 * scale),
     )
 
@@ -346,7 +443,6 @@ def _draw_realtime_overlay(
             bar_color, -1,
         )
 
-    # OpenCV's Hershey fonts do not shape Arabic; show readable letter names.
     bottom_top = h - bottom_height
     text_box_top = bottom_top + round(4 * scale)
     text_box_bottom = bottom_top + round(48 * scale)
@@ -367,19 +463,19 @@ def _draw_realtime_overlay(
 
     if stt_has_error:
         speaker_state = "STT ERROR"
-        status_color = (0, 140, 255)
+        audio_color = (0, 140, 255)
     elif has_stt_text:
         speaker_state = "SPEECH TEXT READY"
-        status_color = (0, 220, 220)
+        audio_color = (0, 220, 220)
     else:
         speaker_state = "SPEECH WAITING"
-        status_color = (180, 180, 180)
+        audio_color = (180, 180, 180)
 
     put_line(
         f"TTS: {'ON' if tts_active else 'OFF'} | "
         f"STT: {'ON' if stt_active else 'OFF'} | {speaker_state}",
         audio_y,
-        status_color,
+        audio_color,
     )
     put_line(
         "Q: QUIT | C: CLEAR | SPACE: WORD | BACKSPACE: DELETE",
@@ -430,200 +526,251 @@ def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
 # الحلقة الرئيسية
 # ---------------------------------------------------------------------------
 
-def run_realtime():
-    model_path = os.path.join("saved_models", "letters_model.pkl")
-    if not os.path.exists(model_path):
-        print("[Error] Model file not found!")
-        print("Run: python 2_train_model.py first.")
-        return
+def run_realtime(
+    model_path: str = MODEL_PATH,
+    landmarker_path: str = HAND_LANDMARKER_PATH,
+    camera_index: int = 0,
+) -> None:
+    """يشغّل التطبيق الكامل مع فحص الحالة وإعادة المحاولة وإغلاق آمن."""
+    while True:
+        report = check_system_readiness(
+            model_path=model_path,
+            landmarker_path=landmarker_path,
+            camera_index=camera_index,
+            probe_camera=False,
+        )
+        print_readiness_screen(report)
 
-    clf = StaticSignClassifier()
-    clf.model = StaticSignClassifier.load(model_path)
+        if not report.model_ready:
+            print(f"\n[Action Required] لتجهيز الموديل، شغّل: {TRAIN_COMMAND}")
+            choice = input("هل تريد إعادة الفحص بعد تشغيل التدريب؟ (r = إعادة فحص / أي مفتاح آخر = خروج): ").strip().lower()
+            if choice == "r":
+                continue
+            return
 
-    try:
-        extractor = HandExtractor(static_mode=False)
-    except RuntimeError as error:
-        print(f"[Error] {error}")
-        return
+        if not report.hand_landmarker_ready:
+            print(f"[Action Required] تأكد من وجود ملف MediaPipe في: {landmarker_path}")
+            choice = input("هل تريد إعادة الفحص؟ (r = إعادة فحص / أي مفتاح آخر = خروج): ").strip().lower()
+            if choice == "r":
+                continue
+            return
 
-    with extractor:
+        clf = StaticSignClassifier()
+        try:
+            clf.model = StaticSignClassifier.load(model_path)
+        except Exception as exc:
+            print(f"[Error] تعذر تحميل نموذج الحروف ({model_path}): {exc}")
+            print(f"[Action Required] جرّب إعادة التدريب عبر: {TRAIN_COMMAND}")
+            return
+
+        try:
+            extractor = HandExtractor(static_mode=False)
+        except Exception as error:
+            print(f"[Error] تعذر تشغيل وحدة الرؤية (MediaPipe): {error}")
+            return
+
         state = AppState()
-
-        # تهيئة TTS داخل سياق extractor لضمان تحرير الموارد عند أي خطأ
-        try:
-            tts = ArabicTTS(voice="ar-EG-SalmaNeural", auto_speak=state.tts_enabled)
-        except Exception as exc:
-            print(f"[Warning] TTS غير متاح: {exc}")
-            tts = None
-
-        # تهيئة STT بموافقة مبدئية False (تُمنح فقط عند ضغط المستخدم على S)
-        try:
-            stt = ArabicSTT(
-                language="ar-EG",
-                energy_threshold=300,
-                pause_threshold=0.8,
-                timeout=None,
-                phrase_time_limit=12.0,
-                on_result=_make_stt_callback(state),
-                cloud_consent=False,
-            )
-            stt_available = True
-        except Exception as exc:
-            print(f"[Warning] STT غير متاح: {exc}")
-            stt = None
-            stt_available = False
-
         dedup = Deduplicator(
             stability_threshold=10,
             release_threshold=5,
             confidence_threshold=0.65,
             repeat_delay=0.5,
         )
-
-        cap = cv2.VideoCapture(0)
+        tts = None
+        stt = None
+        stt_available = False
+        cap = None
+        window_created = False
+        retry_requested = False
 
         try:
-            _create_app_window()
-            _create_stability_controls()
-            print("=" * 56)
-            print("       Wesal AI — تواصل ثنائي الاتجاه")
-            print("=" * 56)
-            print("Q: خروج | C: مسح | Space: مسافة ونطق الكلمة | Backspace: حذف")
-            print("T: TTS | S: STT | R: قراءة STT")
-            print("=" * 56)
+            with extractor:
+                try:
+                    tts = ArabicTTS(voice="ar-EG-SalmaNeural", auto_speak=state.tts_enabled)
+                except Exception as exc:
+                    print(f"[Warning] TTS غير متاح: {exc}")
+                    tts = None
 
-            last_printed_text = ""
-            prev_text = ""
-            last_printed_stt_status = ""
+                try:
+                    stt = ArabicSTT(
+                        language="ar-EG",
+                        energy_threshold=300,
+                        pause_threshold=0.8,
+                        timeout=None,
+                        phrase_time_limit=12.0,
+                        on_result=_make_stt_callback(state),
+                        cloud_consent=False,
+                    )
+                    stt_available = True
+                except Exception as exc:
+                    print(f"[Warning] STT غير متاح: {exc}")
+                    stt = None
+                    stt_available = False
 
-            while cap.isOpened():
-                ret, frame = cap.read()
-                if not ret:
-                    break
+                cap = cv2.VideoCapture(camera_index)
+                if not cap.isOpened():
+                    print(f"[Error] تعذر فتح الكاميرا (index={camera_index}).")
+                    choice = input("هل تريد إعادة محاولة فتح الكاميرا؟ (r = إعادة محاولة / أي مفتاح آخر = خروج): ").strip().lower()
+                    if choice == "r":
+                        retry_requested = True
+                        continue
+                    return
 
-                frame = cv2.flip(frame, 1)
-                conf_pos = cv2.getTrackbarPos("Confidence %", WINDOW_NAME)
-                if conf_pos >= 0:
-                    dedup.confidence_threshold = conf_pos / 100.0
-                frames_pos = cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
-                if frames_pos >= 1:
-                    dedup.stability_threshold = frames_pos
+                _create_app_window()
+                _create_stability_controls()
+                window_created = True
 
-                # 1. استخراج ميزات اليد والتصنيف
-                features = extractor.extract_normalized(frame)
+                print("=" * 62)
+                print("       Wesal AI — تواصل ثنائي الاتجاه (جاهز للتشغيل)")
+                print("=" * 62)
+                print("Q: خروج | C: مسح | Space: مسافة ونطق الكلمة | Backspace: حذف")
+                print("T: TTS | S: STT | R: قراءة STT")
+                print("=" * 62)
 
-                hand_status = "NO HAND"
-                pred_folder = ""
-                conf = 0.0
+                last_printed_text = ""
+                prev_text = ""
+                last_printed_stt_status = ""
+                failed_reads = 0
 
-                if features is not None:
-                    pred_folder, conf = clf.predict_with_confidence(features)
-                    arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
-                    dedup.update(arabic_char, conf)
+                while cap.isOpened():
+                    ret, frame = cap.read()
+                    if not ret or frame is None:
+                        failed_reads += 1
+                        if failed_reads >= 10:
+                            print("\n[Warning] انقطع البث من الكاميرا أو تعذر قراءة الإطارات.")
+                            choice = input("إعادة تشغيل الجلسة؟ (r = إعادة محاولة / أي مفتاح آخر = خروج): ").strip().lower()
+                            if choice == "r":
+                                retry_requested = True
+                            break
+                        continue
 
-                    if conf >= dedup.confidence_threshold:
-                        hand_status = "HAND DETECTED"
+                    failed_reads = 0
+                    frame = cv2.flip(frame, 1)
+
+                    conf_pos = cv2.getTrackbarPos("Confidence %", WINDOW_NAME)
+                    if conf_pos >= 0:
+                        dedup.confidence_threshold = conf_pos / 100.0
+                    frames_pos = cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
+                    if frames_pos >= 1:
+                        dedup.stability_threshold = frames_pos
+
+                    # 1. استخراج ميزات اليد والتصنيف
+                    features = extractor.extract_normalized(frame)
+
+                    hand_status = "NO HAND"
+                    pred_folder = ""
+                    conf = 0.0
+
+                    if features is not None:
+                        pred_folder, conf = clf.predict_with_confidence(features)
+                        arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
+                        dedup.update(arabic_char, conf)
+
+                        if conf >= dedup.confidence_threshold:
+                            hand_status = "HAND DETECTED"
+                        else:
+                            hand_status = "UNCERTAIN"
                     else:
-                        hand_status = "UNCERTAIN"
-                else:
-                    dedup.update(None)
+                        dedup.update(None)
 
-                # 2. تحديث النص المتراكم ونطق الكلمة مرة واحدة عند اكتمالها بمسافة
-                current_text = dedup.get_text()
-                state.set_sign_text(current_text)
+                    # 2. تحديث النص المتراكم ونطق الكلمة مرة واحدة عند اكتمالها بمسافة
+                    current_text = dedup.get_text()
+                    state.set_sign_text(current_text)
 
-                if current_text != last_printed_text:
-                    print(f"\rالكلمة المتكونة: {current_text}       ", end="", flush=True)
-                    last_printed_text = current_text
+                    if current_text != last_printed_text:
+                        print(f"\rالكلمة المتكونة: {current_text}       ", end="", flush=True)
+                        last_printed_text = current_text
 
-                if tts and current_text.endswith(" ") and not prev_text.endswith(" "):
-                    words = current_text.strip().split()
-                    if words:
-                        tts.speak(words[-1])
+                    if tts and current_text.endswith(" ") and not prev_text.endswith(" "):
+                        words = current_text.strip().split()
+                        if words:
+                            tts.speak(words[-1])
 
-                prev_text = current_text
+                    prev_text = current_text
 
-                # طباعة أي نتيجة أو خطأ جديد من STT في الـ Terminal فور وصوله
-                stt_text, stt_status, stt_has_error = state.get_stt_snapshot()
-                if stt_status and stt_status != last_printed_stt_status:
-                    print(f"\n{stt_status}", flush=True)
-                    last_printed_stt_status = stt_status
+                    # طباعة أي نتيجة أو خطأ جديد من STT في الـ Terminal فور وصوله
+                    stt_text, stt_status, stt_has_error = state.get_stt_snapshot()
+                    if stt_status and stt_status != last_printed_stt_status:
+                        print(f"\n{stt_status}", flush=True)
+                        last_printed_stt_status = stt_status
 
-                # 3. رسم واجهة OpenCV
-                english_seq = " ".join(
-                    ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
-                )
+                    # 3. رسم واجهة OpenCV
+                    english_seq = " ".join(
+                        ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
+                    )
 
-                tts_on = bool(tts and tts.auto_speak)
-                stt_active = bool(stt and stt.is_listening)
-                _draw_realtime_overlay(
-                    frame,
-                    hand_status=hand_status,
-                    prediction=pred_folder,
-                    confidence=conf,
-                    text_sequence=english_seq,
-                    arabic_text=current_text,
-                    tts_active=tts_on,
-                    stt_active=stt_active,
-                    has_stt_text=bool(stt_text),
-                    stt_has_error=stt_has_error,
-                    confidence_threshold=dedup.confidence_threshold,
-                )
+                    tts_on = bool(tts and tts.auto_speak)
+                    stt_active = bool(stt and stt.is_listening)
+                    _draw_realtime_overlay(
+                        frame,
+                        hand_status=hand_status,
+                        prediction=pred_folder,
+                        confidence=conf,
+                        text_sequence=english_seq,
+                        arabic_text=current_text,
+                        tts_active=tts_on,
+                        stt_active=stt_active,
+                        has_stt_text=bool(stt_text),
+                        stt_has_error=stt_has_error,
+                        confidence_threshold=dedup.confidence_threshold,
+                    )
 
-                cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
+                    cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
 
-                # 4. معالجة مفاتيح لوحة المفاتيح
-                key = cv2.waitKey(1) & 0xFF
+                    # 4. معالجة مفاتيح لوحة المفاتيح
+                    key = cv2.waitKey(1) & 0xFF
 
-                if key == ord("q"):
-                    break
+                    if key == ord("q"):
+                        break
 
-                elif key == ord("c"):
-                    dedup.clear()
-                    last_printed_text = ""
-                    prev_text = ""
-                    state.set_sign_text("")
-                    print("\rتم مسح النص بالكامل!             ", end="", flush=True)
+                    elif key == ord("c"):
+                        dedup.clear()
+                        last_printed_text = ""
+                        prev_text = ""
+                        state.set_sign_text("")
+                        print("\rتم مسح النص بالكامل!             ", end="", flush=True)
 
-                elif key == ord(" "):
-                    dedup.add_space()
+                    elif key == ord(" "):
+                        dedup.add_space()
 
-                elif key in (8, 127):
-                    dedup.backspace()
+                    elif key in (8, 127):
+                        dedup.backspace()
 
-                elif key == ord("t"):
-                    if tts:
-                        tts.toggle_auto_speak()
-                        state.tts_enabled = tts.auto_speak
-                    else:
-                        print("\n[Warning] TTS غير متاح.")
+                    elif key == ord("t"):
+                        if tts:
+                            tts.toggle_auto_speak()
+                            state.tts_enabled = tts.auto_speak
+                        else:
+                            print("\n[Warning] TTS غير متاح.")
 
-                elif key == ord("s"):
-                    if not stt_available or stt is None:
-                        print(
-                            "\n[Warning] STT غير متاح — تأكد من تثبيت SpeechRecognition و pyaudio."
-                        )
-                    elif stt.is_listening:
-                        stt.stop_listening()
-                        state.clear_stt_status()
-                        print("\n[STT] تم إيقاف الاستماع.")
-                    else:
-                        # ضغط المستخدم على S يُعدّ موافقة صريحة على تفعيل المايك وGoogle STT
-                        stt.set_cloud_consent(True)
-                        if stt.start_listening():
-                            print("\n[STT] بدأ الاستماع من الميكروفون (Google STT)...")
+                    elif key == ord("s"):
+                        if not stt_available or stt is None:
+                            print(
+                                "\n[Warning] STT غير متاح — تأكد من تثبيت SpeechRecognition و pyaudio."
+                            )
+                        elif stt.is_listening:
+                            stt.stop_listening()
+                            state.clear_stt_status()
+                            print("\n[STT] تم إيقاف الاستماع.")
+                        else:
+                            stt.set_cloud_consent(True)
+                            if stt.start_listening():
+                                print("\n[STT] بدأ الاستماع من الميكروفون (Google STT)...")
 
-                elif key == ord("r"):
-                    sign_sentence = dedup.get_text().strip()
-                    if tts and sign_sentence:
-                        tts.speak(sign_sentence, force=True)
-                        print(f"\n[TTS] ينطق الإشارة: {sign_sentence}")
-                    elif not sign_sentence:
-                        print("\n[Info] لا يوجد نص إشارة لنطقه بعد.")
-
+                    elif key == ord("r"):
+                        sign_sentence = dedup.get_text().strip()
+                        if tts and sign_sentence:
+                            tts.speak(sign_sentence, force=True)
+                            print(f"\n[TTS] ينطق الإشارة: {sign_sentence}")
+                        elif not sign_sentence:
+                            print("\n[Info] لا يوجد نص إشارة لنطقه بعد.")
+        except Exception as exc:
+            print(f"\n[Error] حدث خطأ غير متوقع أثناء التشغيل: {exc}")
+            choice = input("هل تريد إعادة المحاولة؟ (r = إعادة محاولة / أي مفتاح آخر = خروج): ").strip().lower()
+            if choice == "r":
+                retry_requested = True
         finally:
-            # 5. إغلاق آمن ومضمون لجميع الموارد
-            print("\n[App] جارٍ الإغلاق...")
+            print("\n[App] جارٍ الإغلاق وتنظيف الموارد...")
             if stt is not None:
                 try:
                     stt.stop_listening()
@@ -636,12 +783,24 @@ def run_realtime():
                 except Exception:
                     pass
 
-            cap.release()
-            cv2.destroyAllWindows()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+            if window_created:
+                try:
+                    cv2.destroyAllWindows()
+                except Exception:
+                    pass
 
         final_stt, _, _ = state.get_stt_snapshot()
         print(f"\nنص الإشارة النهائي : {dedup.get_text()}")
         print(f"آخر جملة STT       : {final_stt}")
+
+        if not retry_requested:
+            return
 
 
 if __name__ == "__main__":
