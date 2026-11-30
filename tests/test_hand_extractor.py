@@ -612,6 +612,8 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
     monkeypatch.setattr(app_mod.cv2, "flip", lambda frame, code: frame)
     monkeypatch.setattr(app_mod.cv2, "namedWindow", lambda *args: None)
     monkeypatch.setattr(app_mod.cv2, "resizeWindow", lambda *args: None)
+    monkeypatch.setattr(app_mod.cv2, "createTrackbar", lambda *args: None)
+    monkeypatch.setattr(app_mod.cv2, "getTrackbarPos", lambda *args: 65)
     monkeypatch.setattr(
         app_mod.cv2,
         "destroyAllWindows",

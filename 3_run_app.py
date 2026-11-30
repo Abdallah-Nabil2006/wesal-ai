@@ -238,6 +238,7 @@ def _draw_realtime_overlay(
     stt_active: bool,
     has_stt_text: bool,
     stt_has_error: bool,
+    confidence_threshold: float = 0.65,
 ) -> None:
     """Draw readable, resolution-aware status panels using OpenCV-safe text."""
     h, w = frame.shape[:2]
@@ -335,7 +336,11 @@ def _draw_realtime_overlay(
     )
     fill_right = bar_left + round((bar_right - bar_left) * confidence)
     if fill_right > bar_left:
-        bar_color = (70, 220, 110) if confidence >= 0.65 else (0, 175, 255)
+        bar_color = (
+            (70, 220, 110)
+            if confidence >= confidence_threshold
+            else (0, 175, 255)
+        )
         cv2.rectangle(
             frame, (bar_left, max(0, bar_y - bar_height)), (fill_right, bar_y),
             bar_color, -1,
@@ -392,6 +397,11 @@ def _create_app_window() -> None:
     """Create a resizable window without enabling fullscreen mode."""
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, 960, 720)
+
+
+def _create_stability_controls() -> None:
+    cv2.createTrackbar("Confidence %", WINDOW_NAME, 65, 100, lambda _: None)
+    cv2.createTrackbar("Stable frames", WINDOW_NAME, 10, 30, lambda _: None)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
@@ -464,15 +474,17 @@ def run_realtime():
             stt_available = False
 
         dedup = Deduplicator(
-            stability_threshold=15,
+            stability_threshold=10,
             release_threshold=5,
             confidence_threshold=0.65,
+            repeat_delay=0.5,
         )
 
         cap = cv2.VideoCapture(0)
 
         try:
             _create_app_window()
+            _create_stability_controls()
             print("=" * 56)
             print("       Wesal AI — تواصل ثنائي الاتجاه")
             print("=" * 56)
@@ -490,6 +502,12 @@ def run_realtime():
                     break
 
                 frame = cv2.flip(frame, 1)
+                conf_pos = cv2.getTrackbarPos("Confidence %", WINDOW_NAME)
+                if conf_pos >= 0:
+                    dedup.confidence_threshold = conf_pos / 100.0
+                frames_pos = cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
+                if frames_pos >= 1:
+                    dedup.stability_threshold = frames_pos
 
                 # 1. استخراج ميزات اليد والتصنيف
                 features = extractor.extract_normalized(frame)
@@ -503,7 +521,7 @@ def run_realtime():
                     arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
                     dedup.update(arabic_char, conf)
 
-                    if conf >= 0.65:
+                    if conf >= dedup.confidence_threshold:
                         hand_status = "HAND DETECTED"
                     else:
                         hand_status = "UNCERTAIN"
@@ -549,6 +567,7 @@ def run_realtime():
                     stt_active=stt_active,
                     has_stt_text=bool(stt_text),
                     stt_has_error=stt_has_error,
+                    confidence_threshold=dedup.confidence_threshold,
                 )
 
                 cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
