@@ -35,7 +35,6 @@ from src.models.static_classifier import StaticSignClassifier
 from src.nlp.deduplicator import Deduplicator
 from src.audio.tts import ArabicTTS
 from src.audio.stt import ArabicSTT, STTResult
-from stability import LetterStabilizer
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +238,7 @@ def _draw_realtime_overlay(
     stt_active: bool,
     has_stt_text: bool,
     stt_has_error: bool,
+    confidence_threshold: float = 0.65,
 ) -> None:
     """Draw readable, resolution-aware status panels using OpenCV-safe text."""
     h, w = frame.shape[:2]
@@ -336,7 +336,11 @@ def _draw_realtime_overlay(
     )
     fill_right = bar_left + round((bar_right - bar_left) * confidence)
     if fill_right > bar_left:
-        bar_color = (70, 220, 110) if confidence >= 0.65 else (0, 175, 255)
+        bar_color = (
+            (70, 220, 110)
+            if confidence >= confidence_threshold
+            else (0, 175, 255)
+        )
         cv2.rectangle(
             frame, (bar_left, max(0, bar_y - bar_height)), (fill_right, bar_y),
             bar_color, -1,
@@ -397,7 +401,7 @@ def _create_app_window() -> None:
 
 def _create_stability_controls() -> None:
     cv2.createTrackbar("Confidence %", WINDOW_NAME, 65, 100, lambda _: None)
-    cv2.createTrackbar("Stable frames", WINDOW_NAME, 5, 30, lambda _: None)
+    cv2.createTrackbar("Stable frames", WINDOW_NAME, 10, 30, lambda _: None)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
@@ -469,8 +473,12 @@ def run_realtime():
             stt = None
             stt_available = False
 
-        dedup = Deduplicator(stability_threshold=1, release_threshold=1)
-        stabilizer = LetterStabilizer()
+        dedup = Deduplicator(
+            stability_threshold=10,
+            release_threshold=5,
+            confidence_threshold=0.65,
+            repeat_delay=0.5,
+        )
 
         cap = cv2.VideoCapture(0)
 
@@ -494,12 +502,12 @@ def run_realtime():
                     break
 
                 frame = cv2.flip(frame, 1)
-                stabilizer.confidence_threshold = (
-                    cv2.getTrackbarPos("Confidence %", WINDOW_NAME) / 100.0
-                )
-                stabilizer.stable_frames = max(
-                    1, cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
-                )
+                conf_pos = cv2.getTrackbarPos("Confidence %", WINDOW_NAME)
+                if conf_pos >= 0:
+                    dedup.confidence_threshold = conf_pos / 100.0
+                frames_pos = cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
+                if frames_pos >= 1:
+                    dedup.stability_threshold = frames_pos
 
                 # 1. استخراج ميزات اليد والتصنيف
                 features = extractor.extract_normalized(frame)
@@ -511,18 +519,13 @@ def run_realtime():
                 if features is not None:
                     pred_folder, conf = clf.predict_with_confidence(features)
                     arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
-                    committed = stabilizer.update(arabic_char, conf)
-                    if committed is not None:
-                        dedup.update(committed, 1.0)
-                    elif conf < stabilizer.confidence_threshold:
-                        dedup.update(None)
+                    dedup.update(arabic_char, conf)
 
-                    if conf >= stabilizer.confidence_threshold:
+                    if conf >= dedup.confidence_threshold:
                         hand_status = "HAND DETECTED"
                     else:
                         hand_status = "UNCERTAIN"
                 else:
-                    stabilizer.reset()
                     dedup.update(None)
 
                 # 2. تحديث النص المتراكم ونطق الكلمة مرة واحدة عند اكتمالها بمسافة
@@ -564,6 +567,7 @@ def run_realtime():
                     stt_active=stt_active,
                     has_stt_text=bool(stt_text),
                     stt_has_error=stt_has_error,
+                    confidence_threshold=dedup.confidence_threshold,
                 )
 
                 cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
@@ -576,7 +580,6 @@ def run_realtime():
 
                 elif key == ord("c"):
                     dedup.clear()
-                    stabilizer.reset()
                     last_printed_text = ""
                     prev_text = ""
                     state.set_sign_text("")
