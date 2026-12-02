@@ -139,10 +139,17 @@ def sanitize_identifier(value: str, field_name: str = "identifier") -> str:
 
 
 def resolve_word_folder(word_input: str, allow_custom: bool = True) -> str:
-    """تحويل الكلمة العربية أو الإنجليزية إلى اسم فولدر موحّد."""
+    """تحويل الرقم (1..N) أو الكلمة العربية أو الإنجليزية إلى اسم فولدر موحّد."""
     text = word_input.strip()
     if not text:
-        raise ValueError("يجب إدخال اسم الكلمة.")
+        raise ValueError("يجب إدخال اسم الكلمة أو رقمها من القائمة.")
+
+    if text.isdigit():
+        menu_keys = list(FOLDER_TO_WORD.keys())
+        idx = int(text) - 1
+        if 0 <= idx < len(menu_keys):
+            return menu_keys[idx]
+        raise ValueError(f"الرقم '{text}' خارج نطاق القائمة (1 إلى {len(menu_keys)}).")
 
     if text in WORD_TO_FOLDER:
         return WORD_TO_FOLDER[text]
@@ -156,7 +163,7 @@ def resolve_word_folder(word_input: str, allow_custom: bool = True) -> str:
 
     raise ValueError(
         f"الكلمة '{word_input}' غير موجودة في WORD_TO_FOLDER. "
-        "استخدم كلمة من القائمة أو اكتب اسماً إنجليزياً صالحاً (مثل: sadr)."
+        "اختر رقم الكلمة من القائمة أو اكتب اسماً إنجليزياً صالحاً (مثل: sadr)."
     )
 
 
@@ -649,9 +656,11 @@ def main() -> None:
         return
 
     print("=== أداة جمع بيانات الكلمات المتحركة - Wesal AI ===")
-    print("الكلمات المعرّفة:", ", ".join(sorted(set(FOLDER_TO_WORD.values()))))
-    subject_input = input("1. أدخل معرّف الشخص بالإنجليزية (مثال: mohamed): ").strip()
-    word_input = input("2. أدخل الكلمة بالعربي أو الإنجليزي (مثال: صدر / sadr): ").strip()
+    print("الكلمات المتاحة (اختر بالرقم أو الاسم الإنجليزي أو العربي):")
+    for idx, (folder_key, arabic_label) in enumerate(FOLDER_TO_WORD.items(), start=1):
+        print(f"  [{idx:>2}] {folder_key:<16} — {arabic_label}")
+    subject_input = input("\n1. أدخل معرّف الشخص بالإنجليزية (مثال: mohamed): ").strip()
+    word_input = input("2. أدخل رقم الكلمة (1-16) أو اسمها بالإنجليزي/العربي: ").strip()
 
     try:
         clean_subject = sanitize_identifier(subject_input, field_name="subject")
