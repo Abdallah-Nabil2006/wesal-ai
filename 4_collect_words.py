@@ -298,7 +298,7 @@ def collect_words(
                     draw_clean_hud(
                         frame=frame,
                         word=word,
-                        rep_num=rep,
+                        rep_num=base_rep_index + rep - 1,
                         target_reps=reps_per_word,
                         state=state,
                         frame_count=len(frame_buffer),
