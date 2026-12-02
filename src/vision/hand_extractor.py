@@ -25,6 +25,7 @@ EXPECTED_MODEL_FILES = {
 }
 NUM_HAND_LANDMARKS = 21
 EXPECTED_FEATURE_DIM = NUM_HAND_LANDMARKS * 3  # 63
+WORD_FEATURE_DIM = EXPECTED_FEATURE_DIM + 2  # 65
 MIN_SCALE_EPS = 1e-6
 MIDDLE_MCP_INDEX = 9  # قاعدة الإصبع الأوسط (محور الكف الأساسي)
 
@@ -303,6 +304,61 @@ class HandExtractor:
             landmarks = results.hand_landmarks[0]
 
         return self.normalize_landmarks(landmarks, align_rotation=self.align_rotation)
+    
+    def _detect_raw_landmarks(self, frame_bgr: np.ndarray):
+        """Internal helper to run MediaPipe detection and return raw 21 landmarks or None."""
+        if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+            return None
+
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+
+        if self.use_legacy:
+            results = self.hands.process(rgb)
+            if not results.multi_hand_landmarks:
+                return None
+            return results.multi_hand_landmarks[0].landmark
+
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        if self.static_mode:
+            results = self.detector.detect(mp_image)
+        else:
+            now_ms = time.monotonic_ns() // 1_000_000
+            timestamp_ms = max(now_ms, self._last_timestamp_ms + 1)
+            self._last_timestamp_ms = timestamp_ms
+            results = self.detector.detect_for_video(mp_image, timestamp_ms)
+
+        if not results.hand_landmarks:
+            return None
+        return results.hand_landmarks[0]
+
+    def extract_word_frame(self, frame_bgr: np.ndarray) -> np.ndarray | None:
+        """
+        Extract a 65-element float32 vector for dynamic word recognition:
+        - [0:63]: identical normalized hand shape vector from normalize_landmarks()
+        - [63:65]: relative wrist coordinates (wrist_x, wrist_y) clamped to [0.0, 1.0]
+        Returns None if no valid single hand is detected.
+        """
+        landmarks = self._detect_raw_landmarks(frame_bgr)
+        if landmarks is None:
+            return None
+
+        shape_vec = self.normalize_landmarks(landmarks, align_rotation=self.align_rotation)
+        if shape_vec is None:
+            return None
+
+        landmarks_list = list(landmarks)
+        wrist = landmarks_list[0]
+        wrist_x = float(np.clip(float(wrist.x), 0.0, 1.0))
+        wrist_y = float(np.clip(float(wrist.y), 0.0, 1.0))
+
+        if not (np.isfinite(wrist_x) and np.isfinite(wrist_y)):
+            return None
+
+        word_vec = np.empty((WORD_FEATURE_DIM,), dtype=np.float32)
+        word_vec[:EXPECTED_FEATURE_DIM] = shape_vec
+        word_vec[EXPECTED_FEATURE_DIM] = wrist_x
+        word_vec[EXPECTED_FEATURE_DIM + 1] = wrist_y
+        return word_vec
 
 
     def __enter__(self):
