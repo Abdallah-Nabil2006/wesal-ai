@@ -15,6 +15,7 @@ Subject-Disjoint (على مستوى الأشخاص) بحيث لا يظهر أي 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import numbers
 from pathlib import Path
 
 import numpy as np
@@ -113,7 +114,12 @@ def discover_processed_files(
 
     entries: list[tuple[Path, str, str]] = []
 
-    for word_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+    # نتجاهل المجلدات المخفية (مثل .ipynb_checkpoints / .git) حتى لا تُعتبر كلمة.
+    word_dirs = sorted(
+        p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")
+    )
+
+    for word_dir in word_dirs:
         for file_path in sorted(word_dir.glob("*.npy")):
             entries.append((file_path, word_dir.name, subject_from_stem(file_path.stem)))
 
@@ -248,7 +254,11 @@ def subject_disjoint_split(
     """
     X, y, subjects = _validate_alignment(X, y, subjects)
 
-    if not isinstance(test_size, (int, float)) or not 0 < test_size < 1:
+    if (
+        isinstance(test_size, bool)
+        or not isinstance(test_size, numbers.Real)
+        or not 0 < test_size < 1
+    ):
         raise ValueError(f"test_size must be a float in (0, 1), got {test_size!r}.")
 
     unique_subjects = np.unique(subjects)
