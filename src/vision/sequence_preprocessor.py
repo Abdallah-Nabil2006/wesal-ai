@@ -193,8 +193,8 @@ def save_processed_sequence(
     np.save(output_path, sequence.astype(np.float32, copy=False))
 
     if metadata is not None:
-        if not isinstance(metadata, dict) or not metadata.get("word") or not metadata.get("person"):
-            raise ValueError("Metadata must be a dict containing 'word' and 'person'.")
+        if not isinstance(metadata, dict) or not metadata.get("word") or not metadata.get("subject"):
+            raise ValueError("Metadata must be a dict containing 'word' and 'subject'.")
         meta_path = output_path.with_suffix(".json")
         meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
 
