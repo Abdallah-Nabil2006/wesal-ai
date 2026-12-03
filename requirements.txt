@@ -1,4 +1,4 @@
-﻿numpy
+numpy
 pandas
 scikit-learn
 xgboost
@@ -13,3 +13,4 @@ pyaudio
 Pillow
 arabic-reshaper
 python-bidi
+aeon
