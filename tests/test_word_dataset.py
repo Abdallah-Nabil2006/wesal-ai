@@ -302,3 +302,32 @@ def test_manifest_and_sidecar_files_are_ignored(tmp_path):
 
     assert X.shape[0] == 2
     assert set(subjects) == {"ahmed", "mona"}
+
+
+def test_hidden_directories_are_not_treated_as_words(tmp_path):
+    root = _build_dataset(tmp_path, words=("salam",), subjects=("ahmed", "mona"), reps=("01",))
+    _write_sample(root, ".ipynb_checkpoints", "ahmed")
+
+    X, y, subjects = load_word_dataset(root)
+
+    assert set(y) == {"salam"}
+    assert len(X) == len(y) == len(subjects) == 2
+
+
+def test_split_accepts_numpy_float_test_size():
+    X = np.zeros((10, TARGET_SEQUENCE_LENGTH, EXPECTED_FEATURE_DIM), dtype=np.float32)
+    y = np.array(["a", "b"] * 5)
+    subjects = np.repeat(["s1", "s2", "s3", "s4", "s5"], 2)
+
+    split = subject_disjoint_split(X, y, subjects, test_size=np.float32(0.2))
+
+    assert set(split.subjects_train).isdisjoint(set(split.subjects_test))
+
+
+def test_split_rejects_bool_test_size():
+    X = np.zeros((4, TARGET_SEQUENCE_LENGTH, EXPECTED_FEATURE_DIM), dtype=np.float32)
+    y = np.array(["a", "b", "a", "b"])
+    subjects = np.array(["s1", "s1", "s2", "s2"])
+
+    with pytest.raises(ValueError):
+        subject_disjoint_split(X, y, subjects, test_size=True)
