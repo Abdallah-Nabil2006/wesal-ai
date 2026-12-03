@@ -76,6 +76,15 @@ def test_reject_sequence_without_motion():
         trim_silence(sequence)
 
 
+def test_reject_short_after_trim():
+    sequence = np.zeros((30, EXPECTED_FEATURE_DIM), dtype=np.float32)
+    sequence[14:17, :] = np.random.default_rng(7).uniform(
+        0.2, 0.8, size=(3, EXPECTED_FEATURE_DIM)
+    )
+    with pytest.raises(ValueError, match="too short after trimming"):
+        trim_silence(sequence)
+
+
 def test_resample_sequence():
     sequence = (
         np.random.default_rng(42)
@@ -99,13 +108,17 @@ def test_save_processed_sequence(tmp_path):
         .random((30, EXPECTED_FEATURE_DIM))
         .astype(np.float32)
     )
-    metadata = {"word": "salam", "person": "person_01"}
+    metadata = {"word": "salam", "subject": "abdallah"}
     output_path = tmp_path / "test_sample.npy"
 
     result = save_processed_sequence(sequence, output_path, metadata)
 
     assert result.exists()
-    assert output_path.with_suffix(".json").exists()
+    meta_file = output_path.with_suffix(".json")
+    assert meta_file.exists()
+    saved_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert saved_meta["subject"] == "abdallah"
+    assert saved_meta["word"] == "salam"
 
     loaded = np.load(result, allow_pickle=False)
     assert loaded.shape == (30, 65)
@@ -119,7 +132,6 @@ def test_preprocess_dataset_batch(tmp_path):
     salam_dir.mkdir(parents=True)
 
     np.save(salam_dir / "abdallah_01.npy", create_sample_sequence())
-    # ملف تالف بدون حركة للتأكد إن الباتش بيتخطاه من غير ما يقع
     np.save(
         salam_dir / "abdallah_02.npy",
         np.zeros((20, EXPECTED_FEATURE_DIM), dtype=np.float32),
@@ -129,7 +141,7 @@ def test_preprocess_dataset_batch(tmp_path):
 
     assert len(manifest) == 1
     assert manifest[0]["word"] == "salam"
-    assert manifest[0]["person"] == "abdallah"
+    assert manifest[0]["subject"] == "abdallah"
     assert (processed_root / "salam" / "abdallah_01.npy").exists()
 
     manifest_file = processed_root / "manifest.json"
