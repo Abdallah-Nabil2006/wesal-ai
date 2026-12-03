@@ -241,13 +241,13 @@ def preprocess_dataset(
         word = word_dir.name
         for raw_file in sorted(word_dir.glob("*.npy")):
             stem_parts = raw_file.stem.rsplit("_", 1)
-            person = stem_parts[0] if len(stem_parts) == 2 else raw_file.stem
+            subject = stem_parts[0] if len(stem_parts) == 2 else raw_file.stem
             rep = stem_parts[1] if len(stem_parts) == 2 else "01"
-
+            
             out_file = processed_root / word / raw_file.name
             meta = {
                 "word": word,
-                "person": person,
+                "subject": subject,
                 "rep": rep,
                 "source_file": str(raw_file.as_posix()),
                 "processed_file": str(out_file.as_posix()),
