@@ -10,7 +10,7 @@ import numpy as np
 
 TARGET_SEQUENCE_LENGTH = 30
 MIN_SEQUENCE_LENGTH = 10
-EXPECTED_FEATURE_DIM = 63
+EXPECTED_FEATURE_DIM = 65
 MOTION_THRESHOLD = 1e-4
 
 
@@ -212,7 +212,7 @@ def save_processed_sequence(
     )
 
     if sequence.shape != expected_shape:
-        raise ValueError("Expected shape (30, 63).")
+        raise ValueError("Expected shape (30, 65).")
 
     if not np.all(np.isfinite(sequence)):
         raise ValueError("Sequence contains invalid values.")
