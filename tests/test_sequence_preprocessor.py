@@ -145,7 +145,7 @@ def test_save_processed_sequence(tmp_path):
 
     with np.load(result, allow_pickle=False) as data:
 
-        assert data["sequence"].shape == (30, 63)
+        assert data["sequence"].shape == (30, 65)
 
         assert np.all(np.isfinite(data["sequence"]))
 
