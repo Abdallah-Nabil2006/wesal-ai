@@ -11,3 +11,6 @@ __pycache__/
 _tmp_extract/
 *.pkl
 .history
+
+# مخرجات benchmark المولّدة (بيتعاد توليدها بالتشغيل)
+experiments/reports/
