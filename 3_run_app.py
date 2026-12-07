@@ -613,7 +613,8 @@ def run_realtime(
                     choice = input("هل تريد إعادة محاولة فتح الكاميرا؟ (r = إعادة محاولة / أي مفتاح آخر = خروج): ").strip().lower()
                     if choice == "r":
                         retry_requested = True
-                    break
+                        continue
+                    return
 
                 _create_app_window()
                 _create_stability_controls()
