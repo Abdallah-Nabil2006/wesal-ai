@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import numpy as np
-import pytest
 
 from src.models.word_classifier import WordSignClassifier
 
@@ -25,25 +24,47 @@ def _make_synthetic_word_dataset(n_subjects: int = 3, reps_per_word: int = 4):
     return np.array(X_list), np.array(y_list), np.array(subj_list)
 
 
-def test_word_classifier_train_predict_and_save_load(tmp_path: Path):
+def test_word_classifier_fit_predict_proba_and_confidence():
     X, y, _ = _make_synthetic_word_dataset()
-    clf = WordSignClassifier(model_type="extratrees", random_state=42, n_jobs=1)
-    clf.train(X, y)
+    clf = WordSignClassifier(n_estimators=20, random_state=42, n_jobs=1)
+    assert clf.fit(X, y) is clf
 
-    label, conf = clf.predict_with_confidence(X[0])
-    assert label in {"salam", "pain", "thank_you"}
-    assert 0.0 <= conf <= 1.0
+    preds = clf.predict(X[:4])
+    assert preds.shape == (4,)
+    assert set(preds).issubset(set(clf.classes_))
+
+    probs = clf.predict_proba(X[:4])
+    assert probs.shape == (4, len(clf.classes_))
+    assert np.allclose(probs.sum(axis=1), 1.0)
+    assert np.array_equal(clf.classes_[np.argmax(probs, axis=1)], preds)
+
+    single_label, single_conf = clf.predict_with_confidence(X[0])
+    assert single_label in set(clf.classes_)
+    assert 0.0 <= single_conf <= 1.0
+
+    batch_conf = clf.predict_with_confidence(X[:4])
+    assert isinstance(batch_conf, list)
+    assert len(batch_conf) == 4
+    for lbl, conf in batch_conf:
+        assert lbl in set(clf.classes_)
+        assert 0.0 <= conf <= 1.0
+
+
+def test_word_classifier_save_and_load_returns_wrapper(tmp_path: Path):
+    X, y, _ = _make_synthetic_word_dataset()
+    clf = WordSignClassifier(n_windows=3, n_estimators=25, random_state=42, n_jobs=1)
+    clf.fit(X, y)
 
     model_file = tmp_path / "words_model.pkl"
-    clf.save(str(model_file))
-    loaded = WordSignClassifier.load(str(model_file))
-    preds = loaded.predict(X[:3])
-    assert len(preds) == 3
+    clf.save(model_file)
 
-
-def test_word_classifier_invalid_model_type():
-    with pytest.raises(ValueError, match="Unsupported model_type"):
-        WordSignClassifier(model_type="unknown_model")
+    loaded = WordSignClassifier.load(model_file)
+    assert isinstance(loaded, WordSignClassifier)
+    assert loaded.n_windows == 3
+    assert loaded.n_estimators == 25
+    assert np.array_equal(loaded.classes_, clf.classes_)
+    assert np.array_equal(loaded.predict(X[:5]), clf.predict(X[:5]))
+    assert np.allclose(loaded.predict_proba(X[:5]), clf.predict_proba(X[:5]))
 
 
 def test_train_words_pipeline_end_to_end(tmp_path: Path):
@@ -70,13 +91,14 @@ def test_train_words_pipeline_end_to_end(tmp_path: Path):
         processed_dir=processed_dir,
         model_path=model_out,
         summary_path=summary_out,
-        model_types=("extratrees", "rf"),
+        n_estimators=20,
         random_state=42,
     )
 
     assert model_out.exists()
     assert summary_out.exists()
-    assert summary["best_model"] in {"EXTRATREES", "RF"}
+    assert summary["model"] == "EXTRATREES"
+    assert summary["model_file"] == model_out.as_posix()
     assert set(summary["dataset_split"]["train_subjects"]).isdisjoint(
         set(summary["dataset_split"]["test_subjects"])
     )

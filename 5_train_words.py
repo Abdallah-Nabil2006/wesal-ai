@@ -21,11 +21,12 @@ def run_word_training_pipeline(
     processed_dir: Path | str = DEFAULT_PROCESSED_ROOT,
     model_path: Path | str = MODEL_PATH,
     summary_path: Path | str = SUMMARY_PATH,
-    model_types: tuple[str, ...] = ("extratrees", "rf", "xgb"),
     n_windows: int = 3,
+    n_estimators: int = 400,
+    class_weight: str = "balanced",
     random_state: int = RANDOM_STATE,
 ) -> dict:
-    """Train and evaluate word models on subject-disjoint splits and save the winner."""
+    """Train and evaluate the winning ExtraTrees word model on subject-disjoint splits."""
     split = load_subject_disjoint_dataset(
         processed_root=processed_dir,
         random_state=random_state,
@@ -36,22 +37,20 @@ def run_word_training_pipeline(
     print(f"[SPLIT] Train subjects ({len(split.X_train)} clips): {train_subj}")
     print(f"[SPLIT] Test  subjects ({len(split.X_test)} clips): {test_subj}")
 
-    best_model, comparison_report = WordSignClassifier.compare_models(
-        X_train=split.X_train,
-        y_train=split.y_train,
-        X_test=split.X_test,
-        y_test=split.y_test,
-        model_types=model_types,
+    classifier = WordSignClassifier(
         n_windows=n_windows,
+        n_estimators=n_estimators,
+        class_weight=class_weight,
         random_state=random_state,
     )
+    classifier.fit(split.X_train, split.y_train)
+    eval_metrics = classifier.evaluate_detailed(split.X_test, split.y_test)
 
     model_path = Path(model_path)
     summary_path = Path(summary_path)
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    best_model.save(str(model_path))
+    classifier.save(model_path)
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
 
-    best_key = comparison_report["best_model"].lower()
     classes = sorted({str(c) for c in split.y_train} | {str(c) for c in split.y_test})
 
     summary_data = {
@@ -62,7 +61,9 @@ def run_word_training_pipeline(
             "raw_feature_dim": EXPECTED_FEATURE_DIM,
             "n_windows": n_windows,
             "engineered_features": expected_feature_count(EXPECTED_FEATURE_DIM, n_windows),
-            "model_types": list(model_types),
+            "model": "ExtraTrees",
+            "n_estimators": n_estimators,
+            "class_weight": class_weight,
         },
         "dataset_split": {
             "total_samples": int(len(split.X_train) + len(split.X_test)),
@@ -73,23 +74,23 @@ def run_word_training_pipeline(
             "num_classes": len(classes),
             "classes": classes,
         },
-        "best_model": comparison_report["best_model"],
-        "best_macro_f1": comparison_report["best_macro_f1"],
-        "best_accuracy": comparison_report["best_accuracy"],
-        "comparison": comparison_report["models"],
-        "per_class_metrics": comparison_report["models"][best_key]["per_class_metrics"],
-        "model_file": str(model_path),
+        "model": "EXTRATREES",
+        "macro_f1": eval_metrics["macro_f1"],
+        "accuracy": eval_metrics["accuracy"],
+        "weighted_f1": eval_metrics["weighted_f1"],
+        "per_class_metrics": eval_metrics["per_class_metrics"],
+        "model_file": model_path.as_posix(),
     }
 
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary_data, f, ensure_ascii=False, indent=2)
 
     print(
-        f"[SAVED] Best word model ({comparison_report['best_model']}) | "
-        f"Macro F1: {comparison_report['best_macro_f1']:.4f} | "
-        f"Accuracy: {comparison_report['best_accuracy'] * 100:.2f}% -> {model_path}"
+        f"[SAVED] Word model (EXTRATREES) | "
+        f"Macro F1: {eval_metrics['macro_f1']:.4f} | "
+        f"Accuracy: {eval_metrics['accuracy'] * 100:.2f}% -> {model_path.as_posix()}"
     )
-    print(f"[SAVED] Training summary -> {summary_path}")
+    print(f"[SAVED] Training summary -> {summary_path.as_posix()}")
     return summary_data
 
 
