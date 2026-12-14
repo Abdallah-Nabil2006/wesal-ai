@@ -22,6 +22,8 @@ from sklearn.pipeline import Pipeline
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+pytest.importorskip("aeon")
+
 from experiments.benchmark_words import (  # noqa: E402
     build_report,
     load_benchmark_split,
@@ -266,3 +268,4 @@ def test_cli_returns_error_code_without_data(tmp_path):
         "--quick",
     ])
     assert code == 2
+
