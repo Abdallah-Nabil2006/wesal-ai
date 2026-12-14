@@ -1,0 +1,11 @@
+{
+  "word": "fever",
+  "subject": "abdoellaithy",
+  "rep": "18",
+  "source_file": "data/words/raw/fever/abdoellaithy_18.npy",
+  "processed_file": "data/words/processed/fever/abdoellaithy_18.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

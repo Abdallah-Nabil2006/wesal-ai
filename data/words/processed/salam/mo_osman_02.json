@@ -1,0 +1,11 @@
+{
+  "word": "salam",
+  "subject": "mo_osman",
+  "rep": "02",
+  "source_file": "data/words/raw/salam/mo_osman_02.npy",
+  "processed_file": "data/words/processed/salam/mo_osman_02.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "word": "good_evening",
+  "subject": "mo_osman",
+  "rep": "02",
+  "source_file": "data/words/raw/good_evening/mo_osman_02.npy",
+  "processed_file": "data/words/processed/good_evening/mo_osman_02.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

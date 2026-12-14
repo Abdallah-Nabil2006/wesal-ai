@@ -1,0 +1,11 @@
+{
+  "word": "no",
+  "subject": "ehab",
+  "rep": "02",
+  "source_file": "data/words/raw/no/ehab_02.npy",
+  "processed_file": "data/words/processed/no/ehab_02.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

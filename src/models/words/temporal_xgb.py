@@ -2,18 +2,18 @@
 src/models/words/temporal_xgb.py
 ================================
 Track A - Temporal Windows: خصائص البداية/الوسط/النهاية + إحصائيات زمنية +
-خصائص السرعة والإزاحة، ثم مقارنة XGBoost مع RandomForest.
+خصائص السرعة والإزاحة، ثم مقارنة ExtraTrees و RandomForest و XGBoost.
 
 الفكرة: التسلسل (30 فريم × 65 ميزة) بيتحوّل لمتجه ثابت الطول بيوصف بداية
 الإشارة ووسطها ونهايتها، وكمان حركة اليد عبر الزمن (سرعة وإزاحة)، وبعدها
-بنستخدم مصنّفات شجرية (XGBoost / RandomForest) على المتجه ده.
+بنستخدم مصنّفات شجرية (ExtraTrees / RandomForest / XGBoost) على المتجه ده.
 """
 
 from __future__ import annotations
 
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
 
@@ -101,13 +101,21 @@ def build_track_a_models(
     quick: bool = False,
 ) -> list[tuple[str, str, object, dict]]:
     """
-    يبني موديلات Track A: نفس هندسة الخصائص مع XGBoost و RandomForest.
+    يبني موديلات Track A: نفس هندسة الخصائص مع ExtraTrees و RandomForest و XGBoost.
 
     بيرجّع ``[(track, name, model, params)]`` وكل موديل Pipeline فيه
     هندسة الخصائص + المصنّف، فبياخد نفس المدخلات الخام ``(n, length, features)``.
     """
+    n_estimators_et = 100 if quick else 400
     n_estimators_rf = 50 if quick else 250
     n_estimators_xgb = 50 if quick else 300
+
+    extra_trees = ExtraTreesClassifier(
+        n_estimators=n_estimators_et,
+        class_weight="balanced",
+        random_state=random_state,
+        n_jobs=n_jobs,
+    )
 
     random_forest = RandomForestClassifier(
         n_estimators=n_estimators_rf,
@@ -128,20 +136,25 @@ def build_track_a_models(
         n_jobs=n_jobs,
     )
 
-    features = TemporalWindowFeatures(n_windows=3)
-
     return [
         (
             "Track A",
+            "Temporal Windows + ExtraTrees",
+            Pipeline([("features", TemporalWindowFeatures(n_windows=3)), ("clf", extra_trees)]),
+            {"model": "ExtraTrees", "n_estimators": n_estimators_et,
+             "class_weight": "balanced", "n_windows": 3},
+        ),
+        (
+            "Track A",
             "Temporal Windows + RandomForest",
-            Pipeline([("features", features), ("clf", random_forest)]),
+            Pipeline([("features", TemporalWindowFeatures(n_windows=3)), ("clf", random_forest)]),
             {"model": "RandomForest", "n_estimators": n_estimators_rf, "max_depth": 20,
              "class_weight": "balanced", "n_windows": 3},
         ),
         (
             "Track A",
             "Temporal Windows + XGBoost",
-            Pipeline([("features", features), ("clf", xgboost)]),
+            Pipeline([("features", TemporalWindowFeatures(n_windows=3)), ("clf", xgboost)]),
             {"model": "XGBoost", "n_estimators": n_estimators_xgb, "max_depth": 6,
              "learning_rate": 0.08, "subsample": 0.8, "colsample_bytree": 0.8,
              "n_windows": 3},

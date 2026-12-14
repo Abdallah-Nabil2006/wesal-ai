@@ -1,0 +1,11 @@
+{
+  "word": "goodbye",
+  "subject": "abdoellaithy",
+  "rep": "08",
+  "source_file": "data/words/raw/goodbye/abdoellaithy_08.npy",
+  "processed_file": "data/words/processed/goodbye/abdoellaithy_08.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

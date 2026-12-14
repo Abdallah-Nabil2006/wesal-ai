@@ -1,0 +1,11 @@
+{
+  "word": "headache",
+  "subject": "eng_mao",
+  "rep": "01",
+  "source_file": "data/words/raw/headache/eng_mao_01.npy",
+  "processed_file": "data/words/processed/headache/eng_mao_01.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

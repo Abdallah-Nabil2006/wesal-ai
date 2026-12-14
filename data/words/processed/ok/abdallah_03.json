@@ -1,0 +1,11 @@
+{
+  "word": "ok",
+  "subject": "abdallah",
+  "rep": "03",
+  "source_file": "data/words/raw/ok/abdallah_03.npy",
+  "processed_file": "data/words/processed/ok/abdallah_03.npy",
+  "shape": [
+    30,
+    65
+  ]
+}
