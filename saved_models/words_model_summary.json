@@ -1,0 +1,119 @@
+{
+  "timestamp": "2026-12-14T23:25:32.717227",
+  "reproducibility": {
+    "random_state": 42,
+    "sequence_length": 30,
+    "raw_feature_dim": 65,
+    "n_windows": 3,
+    "engineered_features": 845,
+    "model": "ExtraTrees",
+    "n_estimators": 400,
+    "class_weight": "balanced"
+  },
+  "dataset_split": {
+    "total_samples": 1024,
+    "train_samples": 794,
+    "test_samples": 230,
+    "train_subjects": [
+      "abdallah",
+      "abdulrahman_rabei",
+      "ammar",
+      "ehab",
+      "eng_mao",
+      "khaled",
+      "mo_osman",
+      "saber"
+    ],
+    "test_subjects": [
+      "abdoellaithy",
+      "mohamed"
+    ],
+    "num_classes": 11,
+    "classes": [
+      "fever",
+      "good_evening",
+      "good_morning",
+      "goodbye",
+      "headache",
+      "my_name",
+      "no",
+      "ok",
+      "pain",
+      "salam",
+      "thank_you"
+    ]
+  },
+  "model": "EXTRATREES",
+  "macro_f1": 0.8463,
+  "accuracy": 0.8478,
+  "weighted_f1": 0.8426,
+  "per_class_metrics": {
+    "fever": {
+      "precision": 0.95,
+      "recall": 0.6333,
+      "f1_score": 0.76,
+      "support": 30
+    },
+    "good_evening": {
+      "precision": 0.6786,
+      "recall": 0.95,
+      "f1_score": 0.7917,
+      "support": 20
+    },
+    "good_morning": {
+      "precision": 0.7692,
+      "recall": 0.5,
+      "f1_score": 0.6061,
+      "support": 20
+    },
+    "goodbye": {
+      "precision": 1.0,
+      "recall": 0.9,
+      "f1_score": 0.9474,
+      "support": 20
+    },
+    "headache": {
+      "precision": 0.8667,
+      "recall": 0.65,
+      "f1_score": 0.7429,
+      "support": 20
+    },
+    "my_name": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1_score": 1.0,
+      "support": 20
+    },
+    "no": {
+      "precision": 0.95,
+      "recall": 0.95,
+      "f1_score": 0.95,
+      "support": 20
+    },
+    "ok": {
+      "precision": 0.9091,
+      "recall": 1.0,
+      "f1_score": 0.9524,
+      "support": 20
+    },
+    "pain": {
+      "precision": 0.7308,
+      "recall": 0.95,
+      "f1_score": 0.8261,
+      "support": 20
+    },
+    "salam": {
+      "precision": 0.9,
+      "recall": 0.9,
+      "f1_score": 0.9,
+      "support": 20
+    },
+    "thank_you": {
+      "precision": 0.7143,
+      "recall": 1.0,
+      "f1_score": 0.8333,
+      "support": 20
+    }
+  },
+  "model_file": "saved_models/words_model.pkl"
+}

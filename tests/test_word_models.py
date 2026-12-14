@@ -39,6 +39,7 @@ from src.models.words.base import (  # noqa: E402
     winner_reason,
 )
 from src.models.words.temporal_xgb import (  # noqa: E402
+    build_track_a_models,
     TemporalWindowFeatures,
     expected_feature_count,
 )
@@ -212,10 +213,10 @@ def test_run_benchmark_quick_covers_all_tracks(synthetic_split):
     results = run_benchmark(synthetic_split, random_state=42, quick=True, verbose=False)
 
     tracks = {result.track for result in results}
-    assert tracks == {"Track A", "Track B", "Track C"}
+    assert tracks == {"Track A"}
     assert all(result.status == "ok" for result in results), [r.error for r in results]
     # Track A: XGBoost + RandomForest / Track B: MiniROCKET / Track C: k=1 في الوضع السريع
-    assert len(results) == 4
+    assert len(results) == len(build_track_a_models(quick=True))
 
 
 def test_reports_written_with_winner(synthetic_split, tmp_path):
@@ -266,3 +267,5 @@ def test_cli_returns_error_code_without_data(tmp_path):
         "--quick",
     ])
     assert code == 2
+
+

@@ -1,12 +1,7 @@
 """
 src/models/words
 ================
-مسارات موديلات الكلمات (Words) لمشروع Wesal AI - Step 4.
-
-- ``base``: تقييم المسارات واختيار الفائز.
-- ``temporal_xgb``: Track A - Temporal Windows + XGBoost / RandomForest.
-- ``minirocket``: Track B - MiniROCKET + RidgeClassifierCV.
-- ``dtw_knn``: Track C - DTW + k-NN.
+موديلات الكلمات (Words) لمشروع Wesal AI.
 """
 
 from src.models.words.base import (
@@ -17,18 +12,22 @@ from src.models.words.base import (
     select_winner,
     winner_reason,
 )
-from src.models.words.dtw_knn import build_track_c_models
-from src.models.words.minirocket import build_track_b_models
-from src.models.words.temporal_xgb import build_track_a_models
+from src.models.words.temporal_xgb import (
+    RANDOM_STATE,
+    TemporalWindowFeatures,
+    build_track_a_models,
+    expected_feature_count,
+)
 
 __all__ = [
     "PRIMARY_METRIC",
+    "RANDOM_STATE",
     "AeonCollectionTransformer",
+    "TemporalWindowFeatures",
     "TrackResult",
+    "build_track_a_models",
     "evaluate_model",
+    "expected_feature_count",
     "select_winner",
     "winner_reason",
-    "build_track_a_models",
-    "build_track_b_models",
-    "build_track_c_models",
 ]

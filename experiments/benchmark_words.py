@@ -53,8 +53,6 @@ from src.models.words.base import (  # noqa: E402
     select_winner,
     winner_reason,
 )
-from src.models.words.dtw_knn import K_VALUES, SAKOE_CHIBA_WINDOW, build_track_c_models  # noqa: E402
-from src.models.words.minirocket import build_track_b_models  # noqa: E402
 from src.models.words.temporal_xgb import build_track_a_models  # noqa: E402
 from src.vision.sequence_preprocessor import (  # noqa: E402
     DEFAULT_PROCESSED_ROOT,
@@ -83,9 +81,7 @@ def build_all_models(
     """كل موديلات المسارات الثلاثة، بترتيب Track A ثم B ثم C."""
     return [
         *build_track_a_models(random_state=random_state, quick=quick),
-        *build_track_b_models(random_state=random_state, quick=quick),
-        *build_track_c_models(quick=quick),
-    ]
+        ]
 
 
 # =====================================
@@ -449,7 +445,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "random_state": args.random_state,
         "quick": args.quick,
         "synthetic_seed": args.synthetic_seed if args.synthetic else None,
-        "track_c": {"k_values": list(K_VALUES), "sakoe_chiba_window": SAKOE_CHIBA_WINDOW},
         "versions": _library_versions(),
     }
 
@@ -476,3 +471,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
