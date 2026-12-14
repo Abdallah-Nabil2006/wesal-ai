@@ -1,0 +1,11 @@
+{
+  "word": "thank_you",
+  "subject": "ammar",
+  "rep": "05",
+  "source_file": "data/words/raw/thank_you/ammar_05.npy",
+  "processed_file": "data/words/processed/thank_you/ammar_05.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

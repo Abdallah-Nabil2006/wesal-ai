@@ -1,0 +1,11 @@
+{
+  "word": "good_evening",
+  "subject": "abdulrahman_rabei",
+  "rep": "10",
+  "source_file": "data/words/raw/good_evening/abdulrahman_rabei_10.npy",
+  "processed_file": "data/words/processed/good_evening/abdulrahman_rabei_10.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

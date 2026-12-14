@@ -1,0 +1,11 @@
+{
+  "word": "pain",
+  "subject": "mo_osman",
+  "rep": "06",
+  "source_file": "data/words/raw/pain/mo_osman_06.npy",
+  "processed_file": "data/words/processed/pain/mo_osman_06.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

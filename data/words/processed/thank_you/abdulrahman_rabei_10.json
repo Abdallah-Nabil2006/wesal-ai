@@ -1,0 +1,11 @@
+{
+  "word": "thank_you",
+  "subject": "abdulrahman_rabei",
+  "rep": "10",
+  "source_file": "data/words/raw/thank_you/abdulrahman_rabei_10.npy",
+  "processed_file": "data/words/processed/thank_you/abdulrahman_rabei_10.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

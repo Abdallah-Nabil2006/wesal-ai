@@ -1,0 +1,11 @@
+{
+  "word": "good_morning",
+  "subject": "ehab",
+  "rep": "06",
+  "source_file": "data/words/raw/good_morning/ehab_06.npy",
+  "processed_file": "data/words/processed/good_morning/ehab_06.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

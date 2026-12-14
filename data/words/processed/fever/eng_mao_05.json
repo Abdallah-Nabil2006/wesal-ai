@@ -1,0 +1,11 @@
+{
+  "word": "fever",
+  "subject": "eng_mao",
+  "rep": "05",
+  "source_file": "data/words/raw/fever/eng_mao_05.npy",
+  "processed_file": "data/words/processed/fever/eng_mao_05.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

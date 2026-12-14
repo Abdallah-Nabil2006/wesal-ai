@@ -1,0 +1,11 @@
+{
+  "word": "my_name",
+  "subject": "ehab",
+  "rep": "10",
+  "source_file": "data/words/raw/my_name/ehab_10.npy",
+  "processed_file": "data/words/processed/my_name/ehab_10.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

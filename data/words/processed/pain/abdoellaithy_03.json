@@ -1,0 +1,11 @@
+{
+  "word": "pain",
+  "subject": "abdoellaithy",
+  "rep": "03",
+  "source_file": "data/words/raw/pain/abdoellaithy_03.npy",
+  "processed_file": "data/words/processed/pain/abdoellaithy_03.npy",
+  "shape": [
+    30,
+    65
+  ]
+}

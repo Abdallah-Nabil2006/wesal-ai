@@ -1,0 +1,11 @@
+{
+  "word": "fever",
+  "subject": "saber",
+  "rep": "10",
+  "source_file": "data/words/raw/fever/saber_10.npy",
+  "processed_file": "data/words/processed/fever/saber_10.npy",
+  "shape": [
+    30,
+    65
+  ]
+}
