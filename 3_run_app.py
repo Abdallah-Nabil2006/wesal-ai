@@ -1080,14 +1080,20 @@ def _screen_size() -> tuple[int, int]:
 
 
 def _default_window_size() -> tuple[int, int]:
-    """نافذة تملأ معظم الشاشة بدون الدخول في وضع ملء الشاشة."""
+    """نافذة تملأ الشاشة تقريباً، مع هامش يكفي لشريط العنوان وشريط المهام.
+
+    الهامش ثابت بالبكسل لا بالنسبة، فتكبر النافذة مع الشاشة
+    وتبقى مقروءة على الشاشات الصغيرة دون أن تخرج عنها.
+    """
     screen_width, screen_height = _screen_size()
     if screen_width <= 0 or screen_height <= 0:
         return 1280, 720
-    return (
-        min(1600, round(screen_width * 0.86)),
-        min(900, round(screen_height * 0.86)),
-    )
+
+    margin_x = max(48, round(screen_width * 0.03))
+    margin_y = max(96, round(screen_height * 0.10))
+    width = max(640, min(screen_width - margin_x, screen_width))
+    height = max(480, min(screen_height - margin_y, screen_height))
+    return width, height
 
 
 def _create_app_window() -> None:
