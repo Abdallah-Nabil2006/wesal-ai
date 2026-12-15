@@ -60,27 +60,99 @@ def test_realtime_overlay_distinguishes_uncertain_and_no_hand_states(monkeypatch
     assert "NO HAND" in rendered_text
 
 
-def test_app_window_is_resizable_and_keeps_aspect_ratio(monkeypatch):
+def test_app_window_opens_fullscreen_with_a_windowed_fallback(monkeypatch):
     app_mod = importlib.import_module("3_run_app")
     calls = []
     monkeypatch.setattr(
-        app_mod.cv2, "namedWindow", lambda name, flags: calls.append((name, flags))
+        app_mod.cv2,
+        "namedWindow",
+        lambda name, flags: calls.append(("namedWindow", name, flags)),
     )
     monkeypatch.setattr(
         app_mod.cv2,
         "resizeWindow",
-        lambda name, width, height: calls.append((name, width, height)),
+        lambda name, width, height: calls.append(("resizeWindow", name, width, height)),
+    )
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "setWindowProperty",
+        lambda name, prop, value: calls.append(("setWindowProperty", name, prop, value)),
     )
 
     app_mod._create_app_window()
 
     assert calls == [
+        ("namedWindow", app_mod.WINDOW_NAME, app_mod.cv2.WINDOW_NORMAL),
+        ("resizeWindow", app_mod.WINDOW_NAME, *app_mod._default_window_size()),
         (
+            "setWindowProperty",
             app_mod.WINDOW_NAME,
-            app_mod.cv2.WINDOW_NORMAL,
+            app_mod.cv2.WND_PROP_FULLSCREEN,
+            app_mod.cv2.WINDOW_FULLSCREEN,
         ),
-        (app_mod.WINDOW_NAME, *app_mod._default_window_size()),
     ]
+
+
+@pytest.mark.parametrize(
+    "width,height,expected",
+    [
+        (1280, 720, 1.0),
+        (1366, 768, 1.0667),
+        (1920, 1080, 1.35),
+        (2560, 1440, 1.35),
+        (1024, 600, 0.8),
+    ],
+)
+def test_ui_scale_adapts_with_the_window_then_stops_growing(width, height, expected):
+    app_mod = importlib.import_module("3_run_app")
+    assert app_mod._ui_scale(width, height) == pytest.approx(expected, abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    "width,height", [(1920, 1080), (1366, 768), (1280, 720), (2560, 1440)]
+)
+def test_camera_pane_stays_clearly_larger_than_the_panel(width, height):
+    app_mod = importlib.import_module("3_run_app")
+    panel_left, panel_right = app_mod._panel_bounds(width)
+    camera_width = panel_left
+    panel_width = panel_right - panel_left
+
+    assert camera_width > panel_width * 1.8
+
+
+def test_legend_keeps_every_row_inside_the_panel(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    drawn = []
+
+    def capture(frame, text, org, font, scale, color, thickness, *args, **kwargs):
+        drawn.append((text, org[0], scale, thickness))
+        return frame
+
+    monkeypatch.setattr(app_mod.cv2, "putText", capture)
+    legend_texts = {key for key, _ in app_mod.CONTROL_LEGEND} | {
+        action for _, action in app_mod.CONTROL_LEGEND
+    }
+
+    for width, height in ((1280, 720), (1366, 768), (1920, 1080), (2560, 1440)):
+        drawn.clear()
+        app_mod._draw_realtime_overlay(
+            np.zeros((height, width, 3), dtype=np.uint8),
+            hand_status="HAND DETECTED",
+            prediction="baa",
+            text_sequence="baa alef lam",
+            arabic_text="مرحبا",
+        )
+
+        panel_left, panel_right = app_mod._panel_bounds(width)
+        legend_rows = [(t, x, s, w) for t, x, s, w in drawn if t in legend_texts]
+        assert len(legend_rows) == 2 * len(app_mod.CONTROL_LEGEND)
+
+        for text, x, scale, thickness in legend_rows:
+            text_width = app_mod.cv2.getTextSize(
+                text, app_mod.cv2.FONT_HERSHEY_SIMPLEX, scale, thickness
+            )[0][0]
+            assert x >= panel_left
+            assert x + text_width <= panel_right
 
 
 def test_letterbox_preserves_camera_aspect_ratio(monkeypatch):

@@ -12,7 +12,7 @@
   T           — تشغيل/إيقاف Auto-Speak (TTS) لنص الإشارة
   S           — تشغيل/إيقاف الاستماع بالميكروفون (STT - يرسل الصوت لـ Google STT)
   R           — قراءة آخر جملة STT أو آخر كلمة بالصوت (TTS)
-  F           — ملء الشاشة / الرجوع إلى نافذة عادية
+  F           — ملء الشاشة / الرجوع إلى نافذة عادية (يبدأ التطبيق بملء الشاشة)
 
 خيارات سطر الأوامر:
   --preview out.png — يرسم شاشة من شاشات الخدمة على إطار اختباري ويحفظها كصورة.
@@ -131,7 +131,14 @@ COLOR_HINT = (120, 118, 114)
 COLOR_CHIP = (52, 46, 42)
 
 # نسبة عرض لوحة الواجهة من عرض النافذة (الكاميرا تأخذ الباقي)
-PANEL_WIDTH_RATIO = 0.40
+# 0.34 تترك للكاميرا ثلثي العرض فتبقى هي المشهد الأساسي،
+# وتظل اللوحة واسعة بما يكفي للجملة ودليل المفاتيح
+PANEL_WIDTH_RATIO = 0.34
+
+# حدود مقياس الواجهة: العناصر تبقى بحجم مقروء على أي شاشة
+# بدل أن تتضخم كلما زادت دقة الشاشة
+MIN_UI_SCALE = 0.62
+MAX_UI_SCALE = 1.35
 
 # توقف قصير بعد آخر إشارة يعني أن الجملة اكتملت، فتُنطق كاملة
 
@@ -713,6 +720,19 @@ def _draw_arabic_text(
     return True
 
 
+def _ui_scale(width: int, height: int) -> float:
+    """مقياس واحد لكل عناصر الواجهة، يتكيّف مع مقاس الشاشة داخل حدود مقروءة.
+
+    الأساس 1280x720 (مقياس 1.0). الشاشات الأكبر تكبّر النص حتى ``MAX_UI_SCALE``
+    فقط، فالمساحة الزائدة تذهب إلى الجملة وصورة الكاميرا بدل أن تصبح كل
+    الكلمات عملاقة، والشاشات الأصغر تصغّر حتى ``MIN_UI_SCALE``.
+    """
+    if width <= 0 or height <= 0:
+        return 1.0
+    raw = min(width / 1280.0, height / 720.0)
+    return max(MIN_UI_SCALE, min(MAX_UI_SCALE, raw))
+
+
 def _panel_bounds(width: int) -> tuple[int, int]:
     """حدود لوحة الواجهة على يمين الإطار: (البداية، النهاية)."""
     panel_width = max(1, round(width * PANEL_WIDTH_RATIO))
@@ -726,7 +746,7 @@ def _draw_start_screen(frame) -> None:
         return
 
     frame[:] = COLOR_PANEL
-    scale = max(0.2, min(width / 1280.0, height / 720.0))
+    scale = _ui_scale(width, height)
     font = cv2.FONT_HERSHEY_SIMPLEX
     centre_x = width // 2
 
@@ -812,16 +832,31 @@ def _draw_legend(
     """
     rows = len(CONTROL_LEGEND)
     line_height = max(10, (bottom - top) // max(1, rows))
-    size = max(0.26, min(0.46, line_height / 74.0))
-    weight = max(1, round(size * 2.4))
     font = cv2.FONT_HERSHEY_SIMPLEX
     chip_pad = max(3, round(line_height * 0.16))
+    gap = max(6, round(line_height * 0.5))
 
-    key_width = max(
-        cv2.getTextSize(key, font, size, weight)[0][0] for key, _ in CONTROL_LEGEND
-    )
+    # حجم الخط يتبع مقياس الواجهة، وينزل تدريجيًا حتى يدخل أطول وصف بجانب
+    # مفتاحه، فيظل الدليل كاملًا ومرئيًا على أي عرض شاشة.
+    available = max(40, right - left)
+    size = max(0.26, min(0.46 * scale, line_height / 74.0))
+    while True:
+        weight = max(1, round(size * 2.4))
+        key_width = max(
+            cv2.getTextSize(key, font, size, weight)[0][0]
+            for key, _ in CONTROL_LEGEND
+        )
+        widest = max(
+            cv2.getTextSize(action, font, size, weight)[0][0]
+            for _, action in CONTROL_LEGEND
+        )
+        if size <= 0.26 or key_width + chip_pad * 2 + gap + widest <= available:
+            break
+        size = round(size - 0.02, 2)
+
+    weight = max(1, round(size * 2.4))
     chip_width = key_width + chip_pad * 2
-    description_x = left + chip_width + max(6, round(line_height * 0.5))
+    description_x = left + chip_width + gap
 
     for index, (key, action) in enumerate(CONTROL_LEGEND):
         row_top = top + index * line_height
@@ -882,7 +917,7 @@ def _draw_realtime_overlay(
 
     frame[:, panel_left:panel_right] = COLOR_PANEL
 
-    scale = max(0.2, min(width / 1280.0, height / 720.0))
+    scale = _ui_scale(width, height)
     font = cv2.FONT_HERSHEY_SIMPLEX
     pad = max(6, round(20 * scale))
 
@@ -947,9 +982,14 @@ def _draw_realtime_overlay(
             max(1, px(1)),
         )
 
-    # 3) الجملة — العنصر الأكبر، لأن الشخص المقابل هو من يقرأها
+    # 3) الجملة — العنصر الأكبر، لأن الشخص المقابل هو من يقرأها.
+    # ارتفاعها محكوم كذلك بعرض اللوحة، فلا تتضخم على الشاشات العالية
+    # حتى تبدو الكاميرا بجانبها صورة مصغّرة.
     sentence_top = mode_y + px(26)
-    sentence_bottom = round(height * 0.42)
+    sentence_bottom = min(
+        round(height * 0.40), sentence_top + round(panel_width * 0.70)
+    )
+    sentence_bottom = max(sentence_bottom, sentence_top + px(40))
     if arabic_text.strip():
         if not _draw_arabic_paragraph(
             frame, arabic_text, content_left, sentence_top, content_right, sentence_bottom
@@ -973,7 +1013,7 @@ def _draw_realtime_overlay(
         )
 
     # 4) آخر إشارة — تغذية راجعة للناطق نفسه
-    sign_y = round(height * 0.47)
+    sign_y = round(height * 0.46)
     put_text("SIGN", content_left, sign_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
     last_sign = (prediction or "--").upper()
     sign_size = 0.62 * scale
@@ -994,7 +1034,7 @@ def _draw_realtime_overlay(
         frame,
         content_left,
         content_right,
-        round(height * 0.56),
+        round(height * 0.54),
         height - pad,
         scale,
         active=("R", "C") if arabic_text.strip() else ("SPACE",),
@@ -1080,8 +1120,9 @@ def _screen_size() -> tuple[int, int]:
 
 
 def _default_window_size() -> tuple[int, int]:
-    """نافذة تملأ الشاشة تقريباً، مع هامش يكفي لشريط العنوان وشريط المهام.
+    """مقاس النافذة العادية: الشاشة ناقص هامش شريط العنوان وشريط المهام.
 
+    التطبيق يبدأ بملء الشاشة، وهذا هو المقاس الذي يعود إليه المفتاح F.
     الهامش ثابت بالبكسل لا بالنسبة، فتكبر النافذة مع الشاشة
     وتبقى مقروءة على الشاشات الصغيرة دون أن تخرج عنها.
     """
@@ -1097,10 +1138,18 @@ def _default_window_size() -> tuple[int, int]:
 
 
 def _create_app_window() -> None:
-    """Create a resizable window that fills most of the screen."""
+    """Open the display fullscreen, whatever the screen size is.
+
+    The windowed size is set first (screen minus the title and task bars), so
+    pressing F has a sensible window to fall back to, then the window is put
+    into fullscreen so the first frame already fills the whole screen.
+    """
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     width, height = _default_window_size()
     cv2.resizeWindow(WINDOW_NAME, width, height)
+    cv2.setWindowProperty(
+        WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
+    )
 
 
 def _window_size() -> tuple[int, int]:
@@ -1261,7 +1310,8 @@ def run_realtime(
                 last_spoken_sentence = ""
                 spoken_word_count = 0
                 started = False
-                fullscreen = False
+                # العرض يبدأ بملء الشاشة، فالمفتاح F هو الذي يرجع لنافذة عادية
+                fullscreen = True
                 prev_text = ""
                 last_printed_stt_status = ""
                 failed_reads = 0
