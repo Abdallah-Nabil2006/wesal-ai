@@ -5,20 +5,29 @@
 
 مفاتيح التحكم أثناء التشغيل:
   Q           — الخروج
+  M           — التبديل بين وضع الحروف (Letters) ووضع الكلمات (Words)
   C           — مسح النص المتكوّن من الإشارات
   Space       — إضافة مسافة ونطق الكلمة المكتملة
   Backspace   — حذف آخر حرف
   T           — تشغيل/إيقاف Auto-Speak (TTS) لنص الإشارة
   S           — تشغيل/إيقاف الاستماع بالميكروفون (STT - يرسل الصوت لـ Google STT)
-  R           — قراءة آخر جملة STT بالصوت (TTS)
+  R           — قراءة آخر جملة STT أو آخر كلمة بالصوت (TTS)
 """
 
+from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
 import os
+import pickle
 import threading
+import time
 import cv2
 import numpy as np
+
+try:
+    import joblib
+except ImportError:
+    joblib = None
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -43,8 +52,17 @@ from src.audio.stt import ArabicSTT, STTResult
 # ---------------------------------------------------------------------------
 
 MODEL_PATH = os.path.join("saved_models", "letters_model.pkl")
+WORDS_MODEL_PATH = os.path.join("saved_models", "words_model.pkl")
 HAND_LANDMARKER_PATH = os.path.join("saved_models", "hand_landmarker.task")
 TRAIN_COMMAND = "python 2_train_model.py"
+TRAIN_WORDS_COMMAND = "python 5_train_words.py"
+
+WORD_SEQ_LEN = 30
+WORD_FEATURE_DIM = 65
+WORD_SLIDING_STRIDE = 6
+WORD_MOTION_THRESHOLD = 0.015
+WORD_SPEAK_COOLDOWN_S = 2.0
+WORD_CONFIDENCE_THRESHOLD = 0.35
 
 FOLDER_TO_ARABIC = {
     "alef": "ا", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
@@ -53,6 +71,20 @@ FOLDER_TO_ARABIC = {
     "tah": "ط", "zah": "ظ", "ain": "ع", "ghain": "غ", "faa": "ف",
     "qaf": "ق", "kaf": "ك", "lam": "ل", "meem": "م", "noon": "ن",
     "heh": "ه", "waw": "و", "yaa": "ي",
+}
+
+WORD_TO_ARABIC = {
+    "fever": "حمى",
+    "good_evening": "مساء الخير",
+    "good_morning": "صباح الخير",
+    "goodbye": "مع السلامة",
+    "headache": "صداع",
+    "my_name": "اسمي",
+    "no": "لا",
+    "ok": "اه",
+    "pain": "ألم",
+    "salam": "السلام عليكم",
+    "thank_you": "شكراً",
 }
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
@@ -72,6 +104,7 @@ class ReadinessReport:
     nlp_ready: bool
     audio_ready: bool
     messages: list[str]
+    words_model_ready: bool = False
 
     @property
     def can_run(self) -> bool:
@@ -83,8 +116,9 @@ def check_system_readiness(
     landmarker_path: str = HAND_LANDMARKER_PATH,
     camera_index: int = 0,
     probe_camera: bool = True,
+    words_model_path: str = WORDS_MODEL_PATH,
 ) -> ReadinessReport:
-    """يفحص جاهزية الموديل، MediaPipe، الكاميرا، NLP، وAudio ويعرض تقريراً واضحاً."""
+    """يفحص جاهزية الموديلات، MediaPipe، الكاميرا، NLP، وAudio ويعرض تقريراً واضحاً."""
     messages: list[str] = []
 
     model_ready = os.path.isfile(model_path)
@@ -93,6 +127,12 @@ def check_system_readiness(
     else:
         messages.append(f"[MISSING] نموذج الحروف غير موجود ({model_path}).")
         messages.append(f"          شغّل الأمر التالي أولاً لتدريب وحفظ النموذج: {TRAIN_COMMAND}")
+
+    words_model_ready = os.path.isfile(words_model_path)
+    if words_model_ready:
+        messages.append(f"[OK] نموذج الكلمات موجود: {words_model_path}")
+    else:
+        messages.append(f"[INFO] نموذج الكلمات غير موجود ({words_model_path}) — وضع الحروف متاح.")
 
     hand_landmarker_ready = os.path.isfile(landmarker_path)
     if hand_landmarker_ready:
@@ -138,6 +178,7 @@ def check_system_readiness(
         nlp_ready=nlp_ready,
         audio_ready=audio_ready,
         messages=messages,
+        words_model_ready=words_model_ready,
     )
 
 
@@ -152,6 +193,138 @@ def print_readiness_screen(report: ReadinessReport) -> None:
 
 
 # ---------------------------------------------------------------------------
+# تحميل وتشغيل موديل الكلمات والنافذة الزمنية
+# ---------------------------------------------------------------------------
+
+def _load_words_artifact(words_model_path: str = WORDS_MODEL_PATH):
+    """يحمّل نموذج الكلمات المحفوظ مرة واحدة دون إسقاط التطبيق عند غيابه."""
+    if not words_model_path or not os.path.isfile(words_model_path):
+        return None
+    if joblib is not None:
+        try:
+            return joblib.load(words_model_path)
+        except Exception:
+            pass
+    with open(words_model_path, "rb") as fh:
+        return pickle.load(fh)
+
+
+def _extract_model_estimator(artifact):
+    """يستخرج الـ estimator سواء كان الكائن موديل مباشر أو dict يحتوي عليه."""
+    if artifact is None:
+        return None
+    if isinstance(artifact, dict):
+        for key in ("pipeline", "model", "estimator", "classifier"):
+            if key in artifact and artifact[key] is not None:
+                return artifact[key]
+    return artifact
+
+
+def _build_word_frame_features(raw_features: np.ndarray | list[float] | None) -> np.ndarray | None:
+    """يبني متجه فريم الكلمات بطول 65 ميزة من مخرجات HandExtractor بأمان."""
+    if raw_features is None:
+        return None
+    arr = np.asarray(raw_features, dtype=np.float32).reshape(-1)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return None
+    if arr.size == WORD_FEATURE_DIM:
+        return arr
+    if arr.size == 63:
+        # 63 landmark values + wrist (x, y) + 0 motion placeholder until sequence diff
+        return np.concatenate([arr, arr[:2]], dtype=np.float32)
+    if arr.size > WORD_FEATURE_DIM:
+        return arr[:WORD_FEATURE_DIM]
+    padded = np.zeros(WORD_FEATURE_DIM, dtype=np.float32)
+    padded[: arr.size] = arr
+    return padded
+
+
+class WordWindowTracker:
+    """يجمع نافذة منزلقة (30x65) ويطلق التنبؤ عند اكتمال النافذة وتوفر الحركة."""
+
+    def __init__(
+        self,
+        seq_len: int = WORD_SEQ_LEN,
+        feature_dim: int = WORD_FEATURE_DIM,
+        stride: int = WORD_SLIDING_STRIDE,
+        motion_threshold: float = WORD_MOTION_THRESHOLD,
+    ):
+        self.seq_len = seq_len
+        self.feature_dim = feature_dim
+        self.stride = max(1, stride)
+        self.motion_threshold = motion_threshold
+        self._buffer: deque[np.ndarray] = deque(maxlen=seq_len)
+        self._frames_since_infer: int = 0
+        self.last_word_label: str = ""
+        self.last_word_arabic: str = ""
+        self.last_confidence: float = 0.0
+        self.status_note: str = "COLLECTING"
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._frames_since_infer = 0
+        self.status_note = "COLLECTING"
+
+    def _has_sufficient_motion(self, seq: np.ndarray) -> bool:
+        if seq.shape[0] < 2:
+            return False
+        diffs = np.linalg.norm(np.diff(seq, axis=0), axis=1)
+        return float(np.mean(diffs)) >= self.motion_threshold
+
+    def push_and_maybe_predict(
+        self,
+        frame_features: np.ndarray | None,
+        estimator,
+    ) -> tuple[str, str, float, bool]:
+        """
+        يضيف فريم (65,) ويعيد (label, arabic_word, confidence, triggered_now).
+        """
+        if frame_features is None:
+            self.status_note = "NO HAND"
+            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+
+        self._buffer.append(np.asarray(frame_features, dtype=np.float32).reshape(self.feature_dim))
+        self._frames_since_infer += 1
+
+        if len(self._buffer) < self.seq_len:
+            self.status_note = f"BUFFERING {len(self._buffer)}/{self.seq_len}"
+            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+
+        seq = np.stack(self._buffer, axis=0).astype(np.float32)  # (30, 65)
+        if not self._has_sufficient_motion(seq):
+            self.status_note = "LOW MOTION"
+            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+
+        if self._frames_since_infer < self.stride and self.last_word_label:
+            self.status_note = "READY"
+            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+
+        if estimator is None:
+            self.status_note = "MODEL MISSING"
+            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+
+        self._frames_since_infer = 0
+        batch = seq[np.newaxis, :, :]  # (1, 30, 65)
+
+        confidence = 1.0
+        if hasattr(estimator, "predict_proba"):
+            probs = np.asarray(estimator.predict_proba(batch), dtype=np.float32)
+            idx = int(np.argmax(probs[0]))
+            confidence = float(probs[0, idx])
+            classes = getattr(estimator, "classes_", None)
+            label = str(classes[idx]) if classes is not None else str(estimator.predict(batch)[0])
+        else:
+            label = str(estimator.predict(batch)[0])
+
+        arabic_word = WORD_TO_ARABIC.get(label, label)
+        self.last_word_label = label
+        self.last_word_arabic = arabic_word
+        self.last_confidence = confidence
+        self.status_note = "WORD PREDICTED"
+        return label, arabic_word, confidence, True
+
+
+# ---------------------------------------------------------------------------
 # AppState — حالة التطبيق المشتركة بين الخيوط
 # ---------------------------------------------------------------------------
 
@@ -161,6 +334,7 @@ class AppState:
     def __init__(self):
         self._lock = threading.Lock()
         self.sign_text: str = ""
+        self.mode: str = "letters"
         self.stt_text: str = ""
         self.stt_status: str = ""
         self.stt_has_error: bool = False
@@ -173,6 +347,14 @@ class AppState:
     def get_sign_text(self) -> str:
         with self._lock:
             return self.sign_text
+
+    def set_mode(self, mode: str) -> None:
+        with self._lock:
+            self.mode = mode if mode in ("letters", "words") else "letters"
+
+    def get_mode(self) -> str:
+        with self._lock:
+            return self.mode
 
     def set_stt_result(
         self, text: str | None, status: str, is_error: bool = False
@@ -336,6 +518,7 @@ def _draw_realtime_overlay(
     has_stt_text: bool,
     stt_has_error: bool,
     confidence_threshold: float = 0.65,
+    mode: str = "letters",
 ) -> None:
     """Draw readable, resolution-aware status panels using OpenCV-safe text."""
     h, w = frame.shape[:2]
@@ -383,7 +566,8 @@ def _draw_realtime_overlay(
         max(3, round(5 * scale)),
     )
     title_y = round(25 * scale)
-    put_line("WESAL AI", title_y, (245, 248, 250))
+    mode_label = "WORDS" if mode == "words" else "LETTERS"
+    put_line(f"WESAL AI [{mode_label}]", title_y, (245, 248, 250))
     live_width = cv2.getTextSize("LIVE", font, font_scale, thickness)[0][0]
     live_x = max(content_x, w - margin - live_width)
     cv2.circle(
@@ -478,7 +662,7 @@ def _draw_realtime_overlay(
         audio_color,
     )
     put_line(
-        "Q: QUIT | C: CLEAR | SPACE: WORD | BACKSPACE: DELETE",
+        "Q: QUIT | M: MODE | C: CLEAR | SPACE: WORD | BKSP: DEL",
         command_y,
         (190, 195, 205),
     )
@@ -493,11 +677,6 @@ def _create_app_window() -> None:
     """Create a resizable window without enabling fullscreen mode."""
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, 960, 720)
-
-
-def _create_stability_controls() -> None:
-    cv2.createTrackbar("Confidence %", WINDOW_NAME, 65, 100, lambda _: None)
-    cv2.createTrackbar("Stable frames", WINDOW_NAME, 10, 30, lambda _: None)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
@@ -530,6 +709,7 @@ def run_realtime(
     model_path: str = MODEL_PATH,
     landmarker_path: str = HAND_LANDMARKER_PATH,
     camera_index: int = 0,
+    words_model_path: str = WORDS_MODEL_PATH,
 ) -> None:
     """يشغّل التطبيق الكامل مع فحص الحالة وإعادة المحاولة وإغلاق آمن."""
     while True:
@@ -538,6 +718,7 @@ def run_realtime(
             landmarker_path=landmarker_path,
             camera_index=camera_index,
             probe_camera=False,
+            words_model_path=words_model_path,
         )
         print_readiness_screen(report)
 
@@ -563,6 +744,16 @@ def run_realtime(
             print(f"[Action Required] جرّب إعادة التدريب عبر: {TRAIN_COMMAND}")
             return
 
+        words_estimator = None
+        try:
+            words_artifact = _load_words_artifact(words_model_path)
+            words_estimator = _extract_model_estimator(words_artifact)
+            if words_estimator is None:
+                print(f"[Info] وضع الكلمات غير نشط لعدم توفر ({words_model_path}).")
+        except Exception as exc:
+            print(f"[Warning] تعذر تحميل نموذج الكلمات ({words_model_path}): {exc}")
+            words_estimator = None
+
         try:
             extractor = HandExtractor(static_mode=False)
         except Exception as error:
@@ -576,6 +767,7 @@ def run_realtime(
             confidence_threshold=0.65,
             repeat_delay=0.5,
         )
+        word_tracker = WordWindowTracker()
         tts = None
         stt = None
         stt_available = False
@@ -617,19 +809,20 @@ def run_realtime(
                     return
 
                 _create_app_window()
-                _create_stability_controls()
                 window_created = True
 
                 print("=" * 62)
                 print("       Wesal AI — تواصل ثنائي الاتجاه (جاهز للتشغيل)")
                 print("=" * 62)
-                print("Q: خروج | C: مسح | Space: مسافة ونطق الكلمة | Backspace: حذف")
-                print("T: TTS | S: STT | R: قراءة STT")
+                print("Q: خروج | M: تبديل الوضع | C: مسح | Space: مسافة | Backspace: حذف")
+                print("T: TTS | S: STT | R: قراءة")
                 print("=" * 62)
 
                 last_printed_text = ""
                 prev_text = ""
                 last_printed_stt_status = ""
+                last_spoken_word = ""
+                last_spoken_at = 0.0
                 failed_reads = 0
 
                 while cap.isOpened():
@@ -647,64 +840,86 @@ def run_realtime(
                     failed_reads = 0
                     frame = cv2.flip(frame, 1)
 
-                    conf_pos = cv2.getTrackbarPos("Confidence %", WINDOW_NAME)
-                    if conf_pos >= 0:
-                        dedup.confidence_threshold = conf_pos / 100.0
-                    frames_pos = cv2.getTrackbarPos("Stable frames", WINDOW_NAME)
-                    if frames_pos >= 1:
-                        dedup.stability_threshold = frames_pos
-
-                    # 1. استخراج ميزات اليد والتصنيف
+                    current_mode = state.get_mode()
                     features = extractor.extract_normalized(frame)
 
                     hand_status = "NO HAND"
-                    pred_folder = ""
+                    pred_label = ""
                     conf = 0.0
 
-                    if features is not None:
-                        pred_folder, conf = clf.predict_with_confidence(features)
-                        arabic_char = FOLDER_TO_ARABIC.get(pred_folder, pred_folder)
-                        dedup.update(arabic_char, conf)
-
-                        if conf >= dedup.confidence_threshold:
-                            hand_status = "HAND DETECTED"
-                        else:
+                    if current_mode == "words":
+                        if words_estimator is None:
                             hand_status = "UNCERTAIN"
-                    else:
-                        dedup.update(None)
+                            pred_label = "no_words_model"
+                        else:
+                            word_feat = _build_word_frame_features(features)
+                            label, arabic_word, word_conf, triggered = word_tracker.push_and_maybe_predict(
+                                word_feat, words_estimator
+                            )
+                            pred_label = label
+                            conf = word_conf
+                            if word_feat is None:
+                                hand_status = "NO HAND"
+                            elif conf >= WORD_CONFIDENCE_THRESHOLD and label:
+                                hand_status = "HAND DETECTED"
+                            else:
+                                hand_status = "UNCERTAIN"
 
-                    # 2. تحديث النص المتراكم ونطق الكلمة مرة واحدة عند اكتمالها بمسافة
-                    current_text = dedup.get_text()
-                    state.set_sign_text(current_text)
+                            if triggered and arabic_word and conf >= WORD_CONFIDENCE_THRESHOLD:
+                                state.set_sign_text(arabic_word)
+                                now = time.monotonic()
+                                can_speak = (
+                                    arabic_word != last_spoken_word
+                                    or (now - last_spoken_at) >= WORD_SPEAK_COOLDOWN_S
+                                )
+                                if tts and tts.auto_speak and can_speak:
+                                    tts.speak(arabic_word)
+                                    last_spoken_word = arabic_word
+                                    last_spoken_at = now
+
+                        current_text = state.get_sign_text()
+                        english_seq = pred_label
+                    else:
+                        if features is not None:
+                            pred_label, conf = clf.predict_with_confidence(features)
+                            arabic_char = FOLDER_TO_ARABIC.get(pred_label, pred_label)
+                            dedup.update(arabic_char, conf)
+
+                            if conf >= dedup.confidence_threshold:
+                                hand_status = "HAND DETECTED"
+                            else:
+                                hand_status = "UNCERTAIN"
+                        else:
+                            dedup.update(None)
+
+                        current_text = dedup.get_text()
+                        state.set_sign_text(current_text)
+
+                        if tts and current_text.endswith(" ") and not prev_text.endswith(" "):
+                            words = current_text.strip().split()
+                            if words:
+                                tts.speak(words[-1])
+
+                        prev_text = current_text
+                        english_seq = " ".join(
+                            ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
+                        )
 
                     if current_text != last_printed_text:
-                        print(f"\rالكلمة المتكونة: {current_text}       ", end="", flush=True)
+                        print(f"\rالنص المتكوّن: {current_text}       ", end="", flush=True)
                         last_printed_text = current_text
 
-                    if tts and current_text.endswith(" ") and not prev_text.endswith(" "):
-                        words = current_text.strip().split()
-                        if words:
-                            tts.speak(words[-1])
-
-                    prev_text = current_text
-
-                    # طباعة أي نتيجة أو خطأ جديد من STT في الـ Terminal فور وصوله
                     stt_text, stt_status, stt_has_error = state.get_stt_snapshot()
                     if stt_status and stt_status != last_printed_stt_status:
                         print(f"\n{stt_status}", flush=True)
                         last_printed_stt_status = stt_status
-
-                    # 3. رسم واجهة OpenCV
-                    english_seq = " ".join(
-                        ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
-                    )
 
                     tts_on = bool(tts and tts.auto_speak)
                     stt_active = bool(stt and stt.is_listening)
                     _draw_realtime_overlay(
                         frame,
                         hand_status=hand_status,
-                        prediction=pred_folder,
+                        prediction=pred_label,
                         confidence=conf,
                         text_sequence=english_seq,
                         arabic_text=current_text,
@@ -713,28 +928,39 @@ def run_realtime(
                         has_stt_text=bool(stt_text),
                         stt_has_error=stt_has_error,
                         confidence_threshold=dedup.confidence_threshold,
+                        mode=current_mode,
                     )
 
                     cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
 
-                    # 4. معالجة مفاتيح لوحة المفاتيح
                     key = cv2.waitKey(1) & 0xFF
 
                     if key == ord("q"):
                         break
 
+                    elif key == ord("m"):
+                        next_mode = "words" if state.get_mode() == "letters" else "letters"
+                        state.set_mode(next_mode)
+                        word_tracker.reset()
+                        last_spoken_word = ""
+                        print(f"\n[Mode] تم التبديل إلى وضع: {next_mode.upper()}")
+
                     elif key == ord("c"):
                         dedup.clear()
+                        word_tracker.reset()
                         last_printed_text = ""
                         prev_text = ""
+                        last_spoken_word = ""
                         state.set_sign_text("")
                         print("\rتم مسح النص بالكامل!             ", end="", flush=True)
 
                     elif key == ord(" "):
-                        dedup.add_space()
+                        if state.get_mode() == "letters":
+                            dedup.add_space()
 
                     elif key in (8, 127):
-                        dedup.backspace()
+                        if state.get_mode() == "letters":
+                            dedup.backspace()
 
                     elif key == ord("t"):
                         if tts:
@@ -758,7 +984,7 @@ def run_realtime(
                                 print("\n[STT] بدأ الاستماع من الميكروفون (Google STT)...")
 
                     elif key == ord("r"):
-                        sign_sentence = dedup.get_text().strip()
+                        sign_sentence = state.get_sign_text().strip()
                         if tts and sign_sentence:
                             tts.speak(sign_sentence, force=True)
                             print(f"\n[TTS] ينطق الإشارة: {sign_sentence}")
@@ -796,7 +1022,7 @@ def run_realtime(
                     pass
 
         final_stt, _, _ = state.get_stt_snapshot()
-        print(f"\nنص الإشارة النهائي : {dedup.get_text()}")
+        print(f"\nنص الإشارة النهائي : {state.get_sign_text()}")
         print(f"آخر جملة STT       : {final_stt}")
 
         if not retry_requested:

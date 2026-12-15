@@ -9,7 +9,6 @@ __pycache__/
 *.mov
 .venv/
 _tmp_extract/
-*.pkl
 .history
 
 # مخرجات benchmark المولّدة (بيتعاد توليدها بالتشغيل)
