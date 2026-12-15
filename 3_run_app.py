@@ -129,6 +129,9 @@ COLOR_WARN = (60, 180, 235)
 COLOR_BAD = (96, 96, 220)
 COLOR_HINT = (120, 118, 114)
 COLOR_CHIP = (52, 46, 42)
+# بطاقة الكلام المسموع: خلفية أفتح قليلًا من اللوحة ولون مميز لها
+COLOR_CARD = (44, 38, 34)
+COLOR_SPEECH = (150, 176, 90)
 
 # نسبة عرض لوحة الواجهة عندما لا تكون أبعاد صورة الكاميرا معروفة بعد
 PANEL_WIDTH_RATIO = 0.34
@@ -146,6 +149,11 @@ MAX_UI_SCALE = 1.35
 
 STAGE_START = "start"
 STAGE_LIVE = "live"
+
+# ملصق قناة الكلام المسموع، وقناة لغة الإشارة، وعدد أسطر النص المسموع الظاهرة
+SPEECH_LABEL = "SPOKEN"
+SIGN_LABEL = "SIGN LANGUAGE"
+SPEECH_MAX_LINES = 3
 STATUS_COLORS = {
     "HAND DETECTED": COLOR_OK,
     "UNCERTAIN": COLOR_WARN,
@@ -908,6 +916,176 @@ def _draw_legend(
         )
 
 
+def _panel_bands(height: int, scale: float, panel_width: int, sentence_top: int) -> dict:
+    """توزيع المساحة الرأسية في اللوحة: الجملة، آخر إشارة، الكلام المسموع، الدليل.
+
+    كل الحدود محسوبة من اللي قبلها، فالترتيب والمسافات واحدة على أي شاشة،
+    وصندوق الجملة يبقى الأكبر فيبقى النص الأكبر على الشاشة.
+    """
+
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    sentence_bottom = min(
+        round(height * 0.38), sentence_top + round(panel_width * 0.70)
+    )
+    sentence_bottom = max(sentence_bottom, sentence_top + px(40))
+    sign_y = sentence_bottom + px(30)
+    speech_top = sign_y + px(26)
+    speech_bottom = max(speech_top + px(64), round(height * 0.60))
+    legend_top = max(speech_bottom + px(24), round(height * 0.62))
+    return {
+        "sentence": (sentence_top, sentence_bottom),
+        "sign_y": sign_y,
+        "speech": (speech_top, speech_bottom),
+        "legend": (legend_top, height - px(20)),
+    }
+
+
+@lru_cache(maxsize=64)
+def _wrap_arabic_lines(
+    text: str, box_width: int, font_size: int, max_lines: int
+) -> tuple:
+    """يقسّم النص العربي على أسطر بمقاس خط ثابت ويحتفظ بآخر الأسطر فقط.
+
+    في الكلام الحي أهم جزء هو آخر ما قيل، فلو طال النص يخرج الأقدم من أعلى
+    ويبقى صندوق البطاقة ثابتًا فلا تتحرك الواجهة مع كل كلمة جديدة.
+    """
+    words = text.split()
+    if not words:
+        return ()
+
+    lines = []
+    current = []
+    for word in words:
+        candidate = " ".join(current + [word])
+        mask = _arabic_text_mask(candidate, font_size)
+        if current and (mask is None or mask.width > box_width):
+            lines.append(" ".join(current))
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        lines.append(" ".join(current))
+    return tuple(lines[-max_lines:])
+
+
+def _draw_speech_card(
+    frame,
+    text: str,
+    left: int,
+    right: int,
+    top: int,
+    bottom: int,
+    scale: float,
+) -> None:
+    """بطاقة الكلام المسموع، مميزة بنيتها لا لونها فقط.
+
+    خلفية أفتح من اللوحة، شريط جانبي على جهة بداية القراءة العربية، ملصق
+    SPOKEN بنقطة ملوّنة، والنص محاذى لليمين ومقسّم على أسطر بمقاس ثابت.
+
+    مقاس الخط يُحسب من ارتفاع المنطقة الكامل، فمقاس النص ما يتغيرش لو طال
+    الكلام؛ البطاقة نفسها تطول لتحت بس، والمساحة المحجوزة في اللوحة ثابتة
+    فالواجهة ما بتتحركش مع كل كلمة.
+    """
+    height, width = frame.shape[:2]
+    x1, y1 = max(0, left), max(0, top)
+    x2, y2 = min(width, right), min(height, bottom)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return
+
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    label_size = 0.36 * scale
+    label_weight = max(1, px(1))
+    label_y = y1 + px(16)
+    text_left = x1 + px(10)
+    text_right = x2 - px(12)
+    text_top = label_y + px(8)
+    text_bottom = y2 - px(8)
+    if text_bottom - text_top < 12 or text_right - text_left < 12:
+        return
+
+    line_height = max(12, (text_bottom - text_top) // SPEECH_MAX_LINES)
+    font_size = max(12, round(line_height * 0.82))
+    lines = (
+        _wrap_arabic_lines(
+            text.strip(), text_right - text_left, font_size, SPEECH_MAX_LINES
+        )
+        if text.strip()
+        else ()
+    )
+
+    # البطاقة على قدر الكلام المكتوب حاليًا، في حدود المساحة المحجوزة
+    used_lines = max(1, len(lines))
+    card_bottom = min(y2, text_top + used_lines * line_height + px(8))
+    cv2.rectangle(frame, (x1, y1), (x2, card_bottom), COLOR_CARD, -1)
+    cv2.rectangle(frame, (x2 - px(3), y1), (x2, card_bottom), COLOR_SPEECH, -1)
+
+    cv2.putText(
+        frame,
+        SPEECH_LABEL,
+        (x1 + px(10), label_y),
+        font,
+        label_size,
+        COLOR_SPEECH,
+        label_weight,
+        cv2.LINE_AA,
+    )
+    label_width = cv2.getTextSize(SPEECH_LABEL, font, label_size, label_weight)[0][0]
+    cv2.circle(
+        frame,
+        (x1 + px(10) + label_width + px(7), label_y - px(4)),
+        max(2, px(3)),
+        COLOR_SPEECH,
+        -1,
+    )
+
+    if not lines:
+        placeholder = "--"
+        placeholder_width = cv2.getTextSize(
+            placeholder, font, 0.5 * scale, max(1, px(1))
+        )[0][0]
+        cv2.putText(
+            frame,
+            placeholder,
+            (max(x1 + px(12), text_right - placeholder_width), text_top + line_height - px(4)),
+            font,
+            0.5 * scale,
+            COLOR_HINT,
+            max(1, px(1)),
+            cv2.LINE_AA,
+        )
+        return
+
+    drew = False
+    for index, line in enumerate(lines):
+        line_top = text_top + index * line_height
+        drew = _draw_arabic_text(
+            frame,
+            line,
+            text_left,
+            line_top,
+            text_right,
+            line_top + line_height,
+            align="right",
+            font_size=font_size,
+        ) or drew
+    if not drew:
+        cv2.putText(
+            frame,
+            _fit_overlay_text(" ".join(lines), text_right - text_left, 0.5 * scale, 1),
+            (x1 + px(12), text_top + line_height - px(4)),
+            font,
+            0.5 * scale,
+            COLOR_TEXT,
+            max(1, px(1)),
+            cv2.LINE_AA,
+        )
+
+
 def _draw_realtime_overlay(
     frame,
     hand_status: str,
@@ -917,11 +1095,14 @@ def _draw_realtime_overlay(
     mode: str = "letters",
     speaking: bool = False,
     frame_aspect: float = 0.0,
+    speech_text: str = "",
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
-    الترتيب: العلامة وحالة اليد، الوضع، الجملة (العنصر الأكبر لأن الشخص
-    المقابل هو من يقرأها)، آخر إشارة كتغذية راجعة للناطق، ثم دليل المفاتيح.
+    الترتيب: العلامة وحالة اليد، الوضع، جملة لغة الإشارة (العنصر الأكبر لأن
+    الشخص المقابل هو من يقرأها)، آخر إشارة كتغذية راجعة للناطق، كلام الشخص
+    السامع، ثم دليل المفاتيح. القناتان ملصقتان (SIGN LANGUAGE / SPOKEN) فتعرف
+    من يتكلم من نظرة واحدة.
     """
     height, width = frame.shape[:2]
     if height < 2 or width < 2:
@@ -1002,11 +1183,16 @@ def _draw_realtime_overlay(
     # 3) الجملة — العنصر الأكبر، لأن الشخص المقابل هو من يقرأها.
     # ارتفاعها محكوم كذلك بعرض اللوحة، فلا تتضخم على الشاشات العالية
     # حتى تبدو الكاميرا بجانبها صورة مصغّرة.
-    sentence_top = mode_y + px(26)
-    sentence_bottom = min(
-        round(height * 0.40), sentence_top + round(panel_width * 0.70)
+    put_text(
+        SIGN_LABEL,
+        content_left,
+        mode_y + px(30),
+        0.36 * scale,
+        COLOR_TEXT_DIM,
+        max(1, px(1)),
     )
-    sentence_bottom = max(sentence_bottom, sentence_top + px(40))
+    bands = _panel_bands(height, scale, panel_width, mode_y + px(48))
+    sentence_top, sentence_bottom = bands["sentence"]
     if arabic_text.strip():
         if not _draw_arabic_paragraph(
             frame, arabic_text, content_left, sentence_top, content_right, sentence_bottom
@@ -1030,7 +1216,7 @@ def _draw_realtime_overlay(
         )
 
     # 4) آخر إشارة — تغذية راجعة للناطق نفسه
-    sign_y = round(height * 0.46)
+    sign_y = bands["sign_y"]
     put_text("SIGN", content_left, sign_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
     last_sign = (prediction or "--").upper()
     sign_size = 0.62 * scale
@@ -1046,13 +1232,20 @@ def _draw_realtime_overlay(
         sign_weight,
     )
 
-    # 5) دليل المفاتيح
+    # 5) كلام الشخص السامع — قناة تانية على الشاشة، بتعامل مختلف عن لغة الإشارة
+    speech_top, speech_bottom = bands["speech"]
+    _draw_speech_card(
+        frame, speech_text, content_left, content_right, speech_top, speech_bottom, scale
+    )
+
+    # 6) دليل المفاتيح
+    legend_top, legend_bottom = bands["legend"]
     _draw_legend(
         frame,
         content_left,
         content_right,
-        round(height * 0.54),
-        height - pad,
+        legend_top,
+        legend_bottom,
         scale,
         active=("R", "C") if arabic_text.strip() else ("SPACE",),
         primary=("R",) if arabic_text.strip() else (),
@@ -1097,6 +1290,7 @@ def _render_overlay_preview(
     arabic_text: str = "مرحبا",
     prediction: str = "baa",
     mode: str = "letters",
+    speech_text: str = "",
 ) -> str:
     """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
     # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
@@ -1119,6 +1313,7 @@ def _render_overlay_preview(
         arabic_text=arabic_text,
         mode=mode,
         speaking=speaking,
+        speech_text=speech_text,
     )
     cv2.imwrite(output_path, display)
     return output_path
@@ -1501,6 +1696,7 @@ def run_realtime(
                             arabic_text=current_text,
                             mode=current_mode,
                             speaking=bool(tts is not None and tts.is_speaking()),
+                            speech_text=stt_text,
                         ),
                     )
 
@@ -1643,6 +1839,7 @@ if __name__ == "__main__":
         extra = {}
         for flag, key in (
             ("--arabic-text", "arabic_text"),
+            ("--speech-text", "speech_text"),
             ("--prediction", "prediction"),
             ("--mode", "mode"),
             ("--width", "width"),

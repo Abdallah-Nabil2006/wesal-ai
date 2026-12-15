@@ -285,3 +285,98 @@ def test_missing_words_model_is_handled_gracefully(tmp_path):
     app_mod = importlib.import_module("3_run_app")
     missing_path = str(tmp_path / "does_not_exist.pkl")
     assert app_mod._load_words_artifact(missing_path) is None
+
+def _panel_split(width, height, app_mod):
+    panel_left, panel_right = app_mod._panel_bounds(width, height, 4 / 3)
+    return panel_left, panel_right - panel_left
+
+
+@pytest.mark.parametrize(
+    "width,height", [(1920, 1080), (1366, 768), (1280, 720), (2560, 1440)]
+)
+def test_both_channels_are_labelled_and_stay_in_their_own_bands(
+    width, height, monkeypatch
+):
+    app_mod = importlib.import_module("3_run_app")
+    drawn = []
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, org, *a, **k: drawn.append((text, org[1])) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((height, width, 3), dtype=np.uint8),
+        hand_status="HAND DETECTED",
+        prediction="baa",
+        text_sequence="baa",
+        arabic_text="مرحبا",
+        speech_text="إزيك النهاردة",
+    )
+
+    texts = [text for text, _ in drawn]
+    assert app_mod.SIGN_LABEL in texts
+    assert app_mod.SPEECH_LABEL in texts
+
+    _, panel_width = _panel_split(width, height, app_mod)
+    sentence_label_y = [y for text, y in drawn if text == app_mod.SIGN_LABEL][0]
+    bands = app_mod._panel_bands(
+        height,
+        app_mod._ui_scale(width, height),
+        panel_width,
+        sentence_label_y + 1,
+    )
+    sentence_top, sentence_bottom = bands["sentence"]
+    speech_top, speech_bottom = bands["speech"]
+    legend_top, legend_bottom = bands["legend"]
+
+    assert sentence_bottom <= speech_top
+    assert speech_bottom <= legend_top
+    assert legend_top < legend_bottom
+    # الجملة تفضل أكبر عنصر على الشاشة
+    assert sentence_bottom - sentence_top > speech_bottom - speech_top
+
+
+@pytest.mark.parametrize("width,height", [(1920, 1080), (1366, 768)])
+def test_speech_text_length_does_not_move_the_layout(width, height, monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    keys = [key for key, _ in app_mod.CONTROL_LEGEND]
+
+    def legend_positions(speech_text):
+        drawn = []
+        monkeypatch.setattr(
+            app_mod.cv2,
+            "putText",
+            lambda frame, text, org, *a, **k: drawn.append((text, org[1])) or frame,
+        )
+        app_mod._draw_realtime_overlay(
+            np.zeros((height, width, 3), dtype=np.uint8),
+            hand_status="HAND DETECTED",
+            prediction="baa",
+            text_sequence="baa",
+            arabic_text="مرحبا",
+            speech_text=speech_text,
+        )
+        return [y for text, y in drawn if text in keys]
+
+    short = legend_positions("أهلاً")
+    long = legend_positions(
+        "أهلاً يا محمد، إزيك النهاردة؟ أنا بخير الحمد لله، أخبارك إيه؟ "
+        "إحنا كنا بنتكلم عن المشروع الجديد ولسه فاضل حاجات كتير."
+    )
+
+    assert short == long
+
+
+def test_transcript_keeps_only_the_newest_lines():
+    app_mod = importlib.import_module("3_run_app")
+    text = (
+        "أهلاً يا محمد، إزيك النهاردة؟ أنا بخير الحمد لله، أخبارك إيه؟ "
+        "إحنا كنا بنتكلم عن المشروع الجديد ولسه فاضل حاجات كتير نخلصها."
+    )
+
+    lines = app_mod._wrap_arabic_lines(text, 400, 40, 3)
+
+    assert 0 < len(lines) <= 3
+    assert text.split()[-1] in lines[-1]
+    assert "أهلاً" not in " ".join(lines)
