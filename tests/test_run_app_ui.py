@@ -23,20 +23,15 @@ def test_realtime_overlay_fits_common_resolutions_and_uses_ascii(
         frame,
         hand_status="HAND DETECTED",
         prediction="alef",
-        confidence=0.87,
         text_sequence=sequence,
         arabic_text="أ ب ت",
-        tts_active=True,
-        stt_active=False,
-        has_stt_text=False,
-        stt_has_error=False,
     )
 
     assert rendered_text
     assert all(text.isascii() for text in rendered_text)
-    assert any("CONFIDENCE: 87%" in text for text in rendered_text)
-    assert any("Q: QUIT" in text for text in rendered_text)
-    assert not any("FULLSCREEN" in text for text in rendered_text)
+    assert any(text == "SPACE" for text in rendered_text)
+    assert any("Speak the sentence" in text for text in rendered_text)
+    assert not any("CONFIDENCE" in text for text in rendered_text)
     assert np.any(frame)
 
 
@@ -49,21 +44,16 @@ def test_realtime_overlay_distinguishes_uncertain_and_no_hand_states(monkeypatch
         lambda frame, text, *args, **kwargs: rendered_text.append(text) or frame,
     )
 
-    for status, prediction, confidence in (
-        ("UNCERTAIN", "baa", 0.42),
-        ("NO HAND", "", 0.0),
+    for status, prediction in (
+        ("UNCERTAIN", "baa"),
+        ("NO HAND", ""),
     ):
         app_mod._draw_realtime_overlay(
             np.zeros((480, 640, 3), dtype=np.uint8),
             hand_status=status,
             prediction=prediction,
-            confidence=confidence,
             text_sequence="",
             arabic_text="",
-            tts_active=False,
-            stt_active=False,
-            has_stt_text=False,
-            stt_has_error=False,
         )
 
     assert "UNCERTAIN" in rendered_text
@@ -123,13 +113,8 @@ def test_realtime_overlay_empty_arabic_text_does_not_show_fallback(monkeypatch):
         np.zeros((480, 640, 3), dtype=np.uint8),
         hand_status="HAND DETECTED",
         prediction="alef",
-        confidence=0.9,
         text_sequence="alef",
         arabic_text="",
-        tts_active=True,
-        stt_active=False,
-        has_stt_text=False,
-        stt_has_error=False,
     )
 
     assert "TEXT: --" in rendered_text
