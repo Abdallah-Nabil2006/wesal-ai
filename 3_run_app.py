@@ -35,14 +35,19 @@ except ImportError:
 
 try:
     from PIL import Image, ImageDraw, ImageFont
+    from PIL import features as pil_features
     import arabic_reshaper
     from bidi.algorithm import get_display
     _ARABIC_RENDERING_AVAILABLE = True
+    # Pillow المبني مع libraqm يقوم بالتشكيل وترتيب الاتجاهين بنفسه.
+    _RAQM_AVAILABLE = bool(pil_features.check("raqm"))
 except ImportError:
     Image = ImageDraw = ImageFont = None
+    pil_features = None
     arabic_reshaper = None
     get_display = None
     _ARABIC_RENDERING_AVAILABLE = False
+    _RAQM_AVAILABLE = False
 
 from src.vision.hand_extractor import HandExtractor
 from src.models.static_classifier import StaticSignClassifier
@@ -501,15 +506,33 @@ def _load_arabic_font(font_size: int):
 
 
 @lru_cache(maxsize=64)
-def _arabic_text_mask(display_text: str, font_size: int):
-    """قصاصة شفافة (mask) للنص العربي المُشكَّل، مقصوصة على حدود الحبر الحقيقية."""
+def _arabic_text_mask(text: str, font_size: int):
+    """قصاصة شفافة (mask) للنص العربي، مقصوصة على حدود الحبر الحقيقية.
+
+    مع libraqm نرسم النص المنطقي كما هو وPillow يتولى التشكيل وترتيب الاتجاهين.
+    بدونه نشكّل الحروف يدويًا ثم نرتّبها بـ get_display قبل الرسم.
+    """
     font = _load_arabic_font(font_size)
-    canvas_width = min(4096, max(64, font_size * (len(display_text) + 4)))
+    canvas_width = min(4096, max(64, font_size * (len(text) + 4)))
     canvas_height = max(32, font_size * 3)
     probe = Image.new("L", (canvas_width, canvas_height), 0)
-    ImageDraw.Draw(probe).text(
-        (font_size, font_size), display_text, font=font, fill=255
-    )
+    draw = ImageDraw.Draw(probe)
+    if _RAQM_AVAILABLE:
+        draw.text(
+            (font_size, font_size),
+            text,
+            font=font,
+            fill=255,
+            direction="rtl",
+            language="ar",
+        )
+    else:
+        draw.text(
+            (font_size, font_size),
+            get_display(arabic_reshaper.reshape(text)),
+            font=font,
+            fill=255,
+        )
     ink_box = probe.getbbox()
     if ink_box is None:
         return None
@@ -518,12 +541,12 @@ def _arabic_text_mask(display_text: str, font_size: int):
 
 @lru_cache(maxsize=64)
 def _fit_arabic_font_size(
-    display_text: str, box_width: int, box_height: int, height_factor: float
+    text: str, box_width: int, box_height: int, height_factor: float
 ) -> int:
-    """أكبر حجم خط يجعل النص المُشكَّل يدخل بالكامل داخل الصندوق."""
+    """أكبر حجم خط يجعل النص يدخل بالكامل داخل الصندوق."""
     font_size = max(12, round(box_height * height_factor))
     while font_size > 12:
-        mask = _arabic_text_mask(display_text, font_size)
+        mask = _arabic_text_mask(text, font_size)
         if (
             mask is not None
             and mask.width <= box_width - 16
@@ -559,11 +582,8 @@ def _draw_arabic_text(
     if box_width <= 1 or box_height <= 1:
         return False
 
-    display_text = get_display(arabic_reshaper.reshape(text))
-    font_size = _fit_arabic_font_size(
-        display_text, box_width, box_height, height_factor
-    )
-    mask = _arabic_text_mask(display_text, font_size)
+    font_size = _fit_arabic_font_size(text, box_width, box_height, height_factor)
+    mask = _arabic_text_mask(text, font_size)
     if mask is None:
         return False
 
