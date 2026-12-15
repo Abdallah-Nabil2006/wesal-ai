@@ -108,6 +108,9 @@ COLOR_OK = (120, 205, 130)
 COLOR_WARN = (60, 180, 235)
 COLOR_BAD = (96, 96, 220)
 COLOR_TRACK = (70, 66, 62)
+COLOR_SCRIM = (26, 23, 21)
+COLOR_HINT = (120, 118, 114)
+SCRIM_ALPHA = 0.62
 STATUS_COLORS = {
     "HAND DETECTED": COLOR_OK,
     "UNCERTAIN": COLOR_WARN,
@@ -567,6 +570,8 @@ def _draw_arabic_text(
     text_width, text_height = mask.size
     if align == "center":
         text_x = max(4, (box_width - text_width) // 2)
+    elif align == "left":
+        text_x = 4
     else:
         text_x = max(4, box_width - text_width - 8)
     text_y = max(0, (box_height - text_height) // 2)
@@ -575,6 +580,14 @@ def _draw_arabic_text(
     region.paste((245, 248, 250), (text_x, text_y), mask)
     frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(region), cv2.COLOR_RGB2BGR)
     return True
+
+
+@lru_cache(maxsize=4)
+def _scrim_layer(width: int, height: int) -> np.ndarray:
+    """طبقة غامقة جاهزة تُدمج مع كل إطار لتثبيت التباين بدون أي صناديق."""
+    layer = np.empty((height, width, 3), dtype=np.uint8)
+    layer[:] = COLOR_SCRIM
+    return layer
 
 
 def _draw_realtime_overlay(
@@ -593,9 +606,10 @@ def _draw_realtime_overlay(
 ) -> None:
     """يرسم كل عناصر الشاشة على الإطار المُمرَّر (لا يفتح كاميرا ولا نافذة).
 
-    الترتيب من فوق لتحت: شريط الوضع، الإشارة الحالية بحجم كبير في المنتصف،
-    شريط الثقة، سطر النص المتكوّن، ثم تلميحات المفاتيح. كل المقاسات مشتقة من
-    تصميم 1280x720 حتى تظل مقروءة على أي دقة كاميرا.
+    التصميم: خلفية غامقة موحّدة بدون أي صناديق، سطر رفيع أعلى الشاشة للوضع
+    والحالة، الإشارة الحالية وحدها في المنتصف بأكبر حجم ممكن، سطر النص العربي
+    أسفل اليسار، شريط ثقة رفيع بعرض الشاشة، وسطر تلميحات خافت في الآخر.
+    المقاسات مشتقة من تصميم 1280x720، وكل الرسم عمليات ثابتة التكلفة لكل إطار.
     """
     height, width = frame.shape[:2]
     if height < 2 or width < 2:
@@ -622,60 +636,29 @@ def _draw_realtime_overlay(
             cv2.LINE_AA,
         )
 
-    def panel(y1: int, y2: int, alpha: float) -> None:
-        top, bottom = max(0, y1), min(height, y2)
-        if bottom <= top:
-            return
-        region = frame[top:bottom, :]
-        overlay = region.copy()
-        cv2.rectangle(overlay, (0, 0), (width - 1, bottom - top - 1), COLOR_PANEL, -1)
-        cv2.addWeighted(overlay, alpha, region, 1.0 - alpha, 0, region)
+    # خلفية غامقة موحّدة: تثبّت التباين فوق أي صورة كاميرا بدون أي صناديق.
+    cv2.addWeighted(frame, 1.0 - SCRIM_ALPHA, _scrim_layer(width, height), SCRIM_ALPHA, 0, frame)
 
-    # 1) شريط الوضع — أكبر نص في الشاشة، يُقرأ من بعيد
-    banner_bottom = px(92)
-    panel(0, banner_bottom, 0.90)
-    cv2.rectangle(
-        frame,
-        (0, max(0, banner_bottom - px(4))),
-        (width - 1, max(0, banner_bottom - 1)),
-        COLOR_ACCENT,
-        -1,
-    )
-
+    # 1) سطر واحد رفيع: الوضع على اليسار، وحالة اليد على اليمين
+    line_y = px(40)
     mode_label = "WORDS" if mode == "words" else "LETTERS"
-    banner_text = f"MODE: {mode_label}"
-    banner_size = 1.25 * scale
-    banner_weight = max(2, px(3))
+    put_text(f"MODE: {mode_label}", px(48), line_y, 0.62 * scale, COLOR_ACCENT, max(1, px(2)))
+
     status = hand_status or "NO HAND"
     status_color = STATUS_COLORS.get(status, COLOR_TEXT)
-    status_size = 0.62 * scale
-    status_weight = max(1, px(2))
-    while (
-        banner_size > 0.5
-        and text_width(banner_text, banner_size, banner_weight)
-        + text_width(status, status_size, status_weight)
-        + px(120)
-        > width
-    ):
-        banner_size -= 0.05
-
-    banner_y = banner_bottom // 2 + px(14)
-    put_text(banner_text, px(28), banner_y, banner_size, COLOR_ACCENT, banner_weight)
-    status_x = max(px(8), width - px(28) - text_width(status, status_size, status_weight))
+    status_size = 0.52 * scale
+    status_weight = max(1, px(1))
+    status_x = max(px(8), width - px(48) - text_width(status, status_size, status_weight))
     cv2.circle(
         frame,
-        (max(px(8), status_x - px(16)), banner_y - px(8)),
-        max(2, px(6)),
+        (max(px(8), status_x - px(14)), line_y - px(6)),
+        max(2, px(4)),
         status_color,
         -1,
     )
-    put_text(status, status_x, banner_y, status_size, status_color, status_weight)
+    put_text(status, status_x, line_y, status_size, status_color, status_weight)
 
-    # 2) الإشارة الحالية بحجم كبير في المنتصف
-    sign_top = banner_bottom
-    sign_bottom = max(sign_top + px(40), px(430))
-    panel(sign_top, sign_bottom, 0.55)
-
+    # 2) الإشارة الحالية وحدها في المنتصف، بأكبر حجم يدخل الشاشة
     if mode == "words":
         big_arabic = WORD_TO_ARABIC.get(prediction, "") if prediction else ""
     else:
@@ -686,141 +669,81 @@ def _draw_realtime_overlay(
         drew_big = _draw_arabic_text(
             frame,
             big_arabic,
-            px(40),
-            sign_top + px(8),
-            width - px(40),
-            sign_bottom - px(8),
+            px(80),
+            px(64),
+            width - px(80),
+            px(470),
             align="center",
             height_factor=1.0,
         )
 
     if not drew_big:
         label = (prediction or "--").upper()
-        size = 3.2 * scale
-        weight = max(2, px(6))
-        while size > 0.6 and text_width(label, size, weight) > width - px(160):
+        size = 3.6 * scale
+        weight = max(2, px(7))
+        while size > 0.6 and text_width(label, size, weight) > width - px(120):
             size -= 0.1
-        baseline = (sign_top + sign_bottom) // 2 + px(40)
         put_text(
             label,
             (width - text_width(label, size, weight)) // 2,
-            baseline,
+            px(340),
             size,
             COLOR_TEXT,
             weight,
         )
 
-    # 3) شريط الثقة — يعكس قيمة الثقة الحقيقية من الموديل
-    confidence = max(0.0, min(1.0, confidence))
-    confidence_threshold = max(0.0, min(1.0, confidence_threshold))
-    bar_left, bar_right = px(48), width - px(48)
-    bar_top, bar_bottom = px(472), px(494)
-    label_y = px(462)
-    panel(px(430), px(500), 0.75)
-
-    put_text(
-        f"CONFIDENCE: {confidence:.0%}",
-        bar_left,
-        label_y,
-        0.72 * scale,
-        COLOR_TEXT,
-        max(1, px(2)),
-    )
-    threshold_text = f"THRESHOLD: {confidence_threshold:.0%}"
-    threshold_weight = max(1, px(1))
-    put_text(
-        threshold_text,
-        max(bar_left, bar_right - text_width(threshold_text, 0.55 * scale, threshold_weight)),
-        label_y,
-        0.55 * scale,
-        COLOR_TEXT_DIM,
-        threshold_weight,
-    )
-
-    cv2.rectangle(frame, (bar_left, bar_top), (bar_right, bar_bottom), COLOR_TRACK, -1)
-    fill_right = bar_left + round((bar_right - bar_left) * confidence)
-    if fill_right > bar_left:
-        bar_color = COLOR_OK if confidence >= confidence_threshold else COLOR_WARN
-        cv2.rectangle(frame, (bar_left, bar_top), (fill_right, bar_bottom), bar_color, -1)
-
-    threshold_x = bar_left + round((bar_right - bar_left) * confidence_threshold)
-    cv2.line(
-        frame,
-        (threshold_x, max(0, bar_top - px(4))),
-        (threshold_x, min(height - 1, bar_bottom + px(4))),
-        COLOR_TEXT_DIM,
-        max(1, px(2)),
-    )
-
-    # 4) سطر النص المتكوّن (عربي من اليمين لليسار)
-    text_top = px(500)
-    text_bottom = max(text_top + px(40), px(645))
-    panel(text_top, text_bottom, 0.90)
-
-    if stt_has_error:
-        audio_state, audio_color = "STT ERROR", COLOR_WARN
-    elif has_stt_text:
-        audio_state, audio_color = "SPEECH TEXT READY", COLOR_OK
-    else:
-        audio_state, audio_color = "SPEECH WAITING", COLOR_TEXT_DIM
-
-    put_text(
-        f"TTS: {'ON' if tts_active else 'OFF'}  |  "
-        f"STT: {'ON' if stt_active else 'OFF'}  |  {audio_state}",
-        px(28),
-        text_top + px(24),
-        0.55 * scale,
-        audio_color,
-        max(1, px(1)),
-    )
-
+    # 3) سطر النص المتكوّن أسفل اليسار، بدون أي صندوق خلفه
     if not arabic_text:
-        put_text(
-            "TEXT: --",
-            px(28),
-            text_top + px(92),
-            0.9 * scale,
-            COLOR_TEXT_DIM,
-            max(1, px(2)),
-        )
+        put_text("TEXT: --", px(48), px(560), 0.9 * scale, COLOR_TEXT_DIM, max(1, px(2)))
     elif not _draw_arabic_text(
         frame,
         arabic_text,
-        px(28),
-        text_top + px(30),
-        width - px(28),
-        text_bottom - px(6),
-        height_factor=0.72,
+        px(48),
+        px(486),
+        width - px(48),
+        px(566),
+        align="left",
+        height_factor=0.9,
     ):
         put_text(
             f"TEXT (FALLBACK): {text_sequence or '--'}",
-            px(28),
-            text_top + px(92),
+            px(48),
+            px(560),
             0.8 * scale,
             COLOR_WARN,
             max(1, px(2)),
         )
 
-    # 5) تلميحات المفاتيح — كل اختصارات التشغيل القديمة كما هي
-    keys_top = px(652)
-    panel(keys_top, height, 0.90)
-    keys_size = 0.5 * scale
-    keys_weight = max(1, px(1))
+    # 4) شريط ثقة رفيع بعرض الشاشة، والنسبة نص صغير في آخره
+    confidence = max(0.0, min(1.0, confidence))
+    bar_left, bar_right = px(48), width - px(48)
+    bar_top, bar_bottom = px(588), px(594)
+    cv2.rectangle(frame, (bar_left, bar_top), (bar_right, bar_bottom), COLOR_TRACK, -1)
+    fill_right = bar_left + round((bar_right - bar_left) * confidence)
+    if fill_right > bar_left:
+        bar_color = COLOR_OK if confidence >= max(0.0, min(1.0, confidence_threshold)) else COLOR_WARN
+        cv2.rectangle(frame, (bar_left, bar_top), (fill_right, bar_bottom), bar_color, -1)
+
+    confidence_text = f"CONFIDENCE: {confidence:.0%}"
+    confidence_size = 0.5 * scale
+    confidence_weight = max(1, px(1))
     put_text(
-        "Q: QUIT  |  M: MODE  |  C: CLEAR  |  SPACE: WORD  |  BKSP: DEL",
-        px(28),
-        keys_top + px(26),
-        keys_size,
+        confidence_text,
+        max(bar_left, bar_right - text_width(confidence_text, confidence_size, confidence_weight)),
+        px(618),
+        confidence_size,
         COLOR_TEXT_DIM,
-        keys_weight,
+        confidence_weight,
     )
+
+    # 5) سطر تلميحات واحد خافت في آخر الشاشة
     put_text(
-        "T: AUTOTTS  |  S: MICROPHONE  |  R: SPEAK SIGN",
-        px(28),
-        keys_top + px(50),
-        keys_size,
-        COLOR_TEXT_DIM,
-        keys_weight,
+        "Q: QUIT   M: MODE   C: CLEAR",
+        px(48),
+        height - px(16),
+        0.42 * scale,
+        COLOR_HINT,
+        max(1, px(1)),
     )
 
 
