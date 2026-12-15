@@ -12,6 +12,9 @@
   T           — تشغيل/إيقاف Auto-Speak (TTS) لنص الإشارة
   S           — تشغيل/إيقاف الاستماع بالميكروفون (STT - يرسل الصوت لـ Google STT)
   R           — قراءة آخر جملة STT أو آخر كلمة بالصوت (TTS)
+
+خيارات سطر الأوامر:
+  --preview out.png — يرسم الواجهة على إطار اختباري (بدون كاميرا) ويحفظها كصورة.
 """
 
 from collections import deque
@@ -19,6 +22,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 import pickle
+import sys
 import threading
 import time
 import cv2
@@ -89,6 +93,26 @@ WORD_TO_ARABIC = {
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
 WINDOW_NAME = "Wesal AI | Live Sign Language"
+
+# مسار المشروع والخط العربي المرفق معه (لا يعتمد على خطوط الويندوز)
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+FONT_DIR = os.path.join(PROJECT_ROOT, "assets", "fonts")
+ARABIC_FONT_FILES = ("IBMPlexSansArabic-Regular.ttf", "IBMPlexSansArabic-Bold.ttf")
+
+# ألوان الواجهة (BGR) — هادئة، وكل النصوص على لوحات غامقة لتظل مقروءة فوق أي خلفية
+COLOR_PANEL = (34, 28, 24)
+COLOR_TEXT = (242, 242, 238)
+COLOR_TEXT_DIM = (170, 170, 166)
+COLOR_ACCENT = (41, 107, 232)
+COLOR_OK = (120, 205, 130)
+COLOR_WARN = (60, 180, 235)
+COLOR_BAD = (96, 96, 220)
+COLOR_TRACK = (70, 66, 62)
+STATUS_COLORS = {
+    "HAND DETECTED": COLOR_OK,
+    "UNCERTAIN": COLOR_WARN,
+    "NO HAND": COLOR_BAD,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +424,9 @@ def _make_stt_callback(state: AppState):
 # واجهة OpenCV
 # ---------------------------------------------------------------------------
 
+_FONT_FALLBACK_WARNED = False
+
+
 def _fit_overlay_text(
     text: str,
     max_width: int,
@@ -444,20 +471,64 @@ def _fit_overlay_text(
     return prefix + fitted
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _load_arabic_font(font_size: int):
-    """تحميل الخط العربي مرة واحدة وتخزينه في الذاكرة لتجنب بطء الـ FPS."""
-    for font_path in (
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-    ):
+    """تحميل الخط العربي المرفق بالمشروع مرة واحدة وتخزينه في الذاكرة.
+
+    المسار يُحسب من جذر المشروع لا من مجلد التشغيل، فالتطبيق يعمل من أي مكان.
+    لو الملف غير موجود نرجع للخط الافتراضي ونطبع تحذيرًا مرة واحدة.
+    """
+    global _FONT_FALLBACK_WARNED
+
+    for file_name in ARABIC_FONT_FILES:
+        font_path = os.path.join(FONT_DIR, file_name)
         if os.path.isfile(font_path):
             try:
                 return ImageFont.truetype(font_path, font_size)
             except OSError:
                 continue
+
+    if not _FONT_FALLBACK_WARNED:
+        print(
+            f"[Warning] لم يتم العثور على الخط العربي في {FONT_DIR} "
+            "— سيتم استخدام الخط الافتراضي (قد لا يظهر التشكيل العربي صحيحًا)."
+        )
+        _FONT_FALLBACK_WARNED = True
     return ImageFont.load_default()
+
+
+@lru_cache(maxsize=64)
+def _arabic_text_mask(display_text: str, font_size: int):
+    """قصاصة شفافة (mask) للنص العربي المُشكَّل، مقصوصة على حدود الحبر الحقيقية."""
+    font = _load_arabic_font(font_size)
+    canvas_width = min(4096, max(64, font_size * (len(display_text) + 4)))
+    canvas_height = max(32, font_size * 3)
+    probe = Image.new("L", (canvas_width, canvas_height), 0)
+    ImageDraw.Draw(probe).text(
+        (font_size, font_size), display_text, font=font, fill=255
+    )
+    ink_box = probe.getbbox()
+    if ink_box is None:
+        return None
+    return probe.crop(ink_box)
+
+
+@lru_cache(maxsize=64)
+def _fit_arabic_font_size(
+    display_text: str, box_width: int, box_height: int, height_factor: float
+) -> int:
+    """أكبر حجم خط يجعل النص المُشكَّل يدخل بالكامل داخل الصندوق."""
+    font_size = max(12, round(box_height * height_factor))
+    while font_size > 12:
+        mask = _arabic_text_mask(display_text, font_size)
+        if (
+            mask is not None
+            and mask.width <= box_width - 16
+            and mask.height <= box_height - 8
+        ):
+            return font_size
+        font_size -= 2
+    return 12
 
 
 def _draw_arabic_text(
@@ -467,42 +538,42 @@ def _draw_arabic_text(
     box_top: int,
     box_right: int,
     box_bottom: int,
+    align: str = "right",
+    height_factor: float = 0.62,
 ) -> bool:
-    """يرسم النص العربي على منطقة الصندوق فقط (ROI) بأداء عالٍ."""
+    """يرسم النص العربي المُشكَّل داخل منطقة محددة (ROI) بأداء عالٍ.
+
+    ``align="right"`` لسطر النص المتكوّن، و``align="center"`` للحرف/الكلمة الكبيرة.
+    """
     if not _ARABIC_RENDERING_AVAILABLE or not text:
         return False
 
-    h, w = frame.shape[:2]
+    height, width = frame.shape[:2]
     x1, y1 = max(0, box_left), max(0, box_top)
-    x2, y2 = min(w, box_right), min(h, box_bottom)
+    x2, y2 = min(width, box_right), min(height, box_bottom)
     box_width = x2 - x1
     box_height = y2 - y1
     if box_width <= 1 or box_height <= 1:
         return False
 
-    roi = frame[y1:y2, x1:x2]
-    image = Image.fromarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
-    draw = ImageDraw.Draw(image)
-
     display_text = get_display(arabic_reshaper.reshape(text))
-    font_size = max(18, round(box_height * 0.62))
-    font = _load_arabic_font(font_size)
+    font_size = _fit_arabic_font_size(
+        display_text, box_width, box_height, height_factor
+    )
+    mask = _arabic_text_mask(display_text, font_size)
+    if mask is None:
+        return False
 
-    while font_size > 12:
-        bbox = draw.textbbox((0, 0), display_text, font=font)
-        if (bbox[2] - bbox[0]) <= box_width - 12:
-            break
-        font_size -= 2
-        font = _load_arabic_font(font_size)
+    text_width, text_height = mask.size
+    if align == "center":
+        text_x = max(4, (box_width - text_width) // 2)
+    else:
+        text_x = max(4, box_width - text_width - 8)
+    text_y = max(0, (box_height - text_height) // 2)
 
-    bbox = draw.textbbox((0, 0), display_text, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-    tx = max(4, box_width - text_w - 8)
-    ty = max(0, (box_height - text_h) // 2 - bbox[1])
-    draw.text((tx, ty), display_text, font=font, fill=(245, 248, 250))
-
-    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    region = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+    region.paste((245, 248, 250), (text_x, text_y), mask)
+    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(region), cv2.COLOR_RGB2BGR)
     return True
 
 
@@ -520,157 +591,267 @@ def _draw_realtime_overlay(
     confidence_threshold: float = 0.65,
     mode: str = "letters",
 ) -> None:
-    """Draw readable, resolution-aware status panels using OpenCV-safe text."""
-    h, w = frame.shape[:2]
-    scale = max(0.55, min(1.0, w / 960.0, h / 540.0))
-    font_scale = max(0.42, 0.64 * scale)
-    thickness = max(1, round(scale * 2))
-    margin = max(8, round(14 * scale))
-    top_height = min(h, round(122 * scale))
-    bottom_height = min(max(0, h - top_height), round(136 * scale))
-    for y1, y2 in ((0, top_height), (h - bottom_height, h)):
-        if y2 > y1:
-            panel = frame[y1:y2, :]
-            overlay = panel.copy()
-            cv2.rectangle(
-                overlay, (0, 0), (w - 1, y2 - y1 - 1), (34, 20, 13), -1
-            )
-            cv2.addWeighted(overlay, 0.84, panel, 0.16, 0, panel)
+    """يرسم كل عناصر الشاشة على الإطار المُمرَّر (لا يفتح كاميرا ولا نافذة).
 
+    الترتيب من فوق لتحت: شريط الوضع، الإشارة الحالية بحجم كبير في المنتصف،
+    شريط الثقة، سطر النص المتكوّن، ثم تلميحات المفاتيح. كل المقاسات مشتقة من
+    تصميم 1280x720 حتى تظل مقروءة على أي دقة كاميرا.
+    """
+    height, width = frame.shape[:2]
+    if height < 2 or width < 2:
+        return
+
+    scale = max(0.2, min(1.0, width / 1280.0, height / 720.0))
     font = cv2.FONT_HERSHEY_SIMPLEX
-    content_x = margin + round(12 * scale)
 
-    def put_line(
-        text: str,
-        y: int,
-        color: tuple,
-        from_end: bool = False,
-        x: int | None = None,
-    ):
-        x = content_x if x is None else x
-        max_width = max(1, w - x - margin)
-        visible_text = _fit_overlay_text(
-            text, max_width, font_scale, thickness, from_end=from_end
-        )
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    def text_width(text: str, size: float, weight: int) -> int:
+        return cv2.getTextSize(text, font, size, weight)[0][0]
+
+    def put_text(text: str, x: int, y: int, size: float, color, weight: int) -> None:
         cv2.putText(
-            frame, visible_text, (x, max(1, min(h - 1, y))),
-            font, font_scale, color, thickness, cv2.LINE_AA,
+            frame,
+            text,
+            (max(0, x), max(1, min(height - 1, y))),
+            font,
+            size,
+            color,
+            weight,
+            cv2.LINE_AA,
         )
 
-    accent_x = margin
-    cv2.line(
-        frame,
-        (accent_x, round(12 * scale)),
-        (accent_x, min(top_height - 2, round(108 * scale))),
-        (230, 202, 48),
-        max(3, round(5 * scale)),
-    )
-    title_y = round(25 * scale)
-    mode_label = "WORDS" if mode == "words" else "LETTERS"
-    put_line(f"WESAL AI [{mode_label}]", title_y, (245, 248, 250))
-    live_width = cv2.getTextSize("LIVE", font, font_scale, thickness)[0][0]
-    live_x = max(content_x, w - margin - live_width)
-    cv2.circle(
-        frame,
-        (max(content_x, live_x - round(10 * scale)), title_y - round(5 * scale)),
-        max(3, round(4 * scale)),
-        (116, 218, 91),
-        -1,
-    )
-    put_line("LIVE", title_y, (116, 218, 91), x=live_x)
-    status_colors = {
-        "HAND DETECTED": (116, 218, 91),
-        "UNCERTAIN": (40, 174, 255),
-        "NO HAND": (95, 95, 242),
-    }
-    status_y = round(51 * scale)
-    hand_color = status_colors.get(hand_status, (235, 240, 245))
-    cv2.circle(
-        frame,
-        (content_x + round(4 * scale), status_y - round(5 * scale)),
-        max(3, round(4 * scale)),
-        hand_color,
-        -1,
-    )
-    put_line(
-        hand_status,
-        status_y,
-        hand_color,
-        x=content_x + round(13 * scale),
-    )
+    def panel(y1: int, y2: int, alpha: float) -> None:
+        top, bottom = max(0, y1), min(height, y2)
+        if bottom <= top:
+            return
+        region = frame[top:bottom, :]
+        overlay = region.copy()
+        cv2.rectangle(overlay, (0, 0), (width - 1, bottom - top - 1), COLOR_PANEL, -1)
+        cv2.addWeighted(overlay, alpha, region, 1.0 - alpha, 0, region)
 
-    confidence = max(0.0, min(1.0, confidence))
-    prediction_line = (
-        f"SIGN: {prediction.upper()} | CONFIDENCE: {confidence:.0%}"
-        if prediction
-        else "SIGN: -- | CONFIDENCE: --"
-    )
-    put_line(prediction_line, round(77 * scale), (235, 240, 245))
-
-    bar_left = content_x
-    bar_right = max(bar_left + 1, w - margin)
-    bar_y = max(1, min(top_height - 1, round(92 * scale)))
-    bar_height = max(2, round(6 * scale))
+    # 1) شريط الوضع — أكبر نص في الشاشة، يُقرأ من بعيد
+    banner_bottom = px(92)
+    panel(0, banner_bottom, 0.90)
     cv2.rectangle(
-        frame, (bar_left, max(0, bar_y - bar_height)), (bar_right, bar_y),
-        (85, 90, 98), -1,
+        frame,
+        (0, max(0, banner_bottom - px(4))),
+        (width - 1, max(0, banner_bottom - 1)),
+        COLOR_ACCENT,
+        -1,
     )
+
+    mode_label = "WORDS" if mode == "words" else "LETTERS"
+    banner_text = f"MODE: {mode_label}"
+    banner_size = 1.25 * scale
+    banner_weight = max(2, px(3))
+    status = hand_status or "NO HAND"
+    status_color = STATUS_COLORS.get(status, COLOR_TEXT)
+    status_size = 0.62 * scale
+    status_weight = max(1, px(2))
+    while (
+        banner_size > 0.5
+        and text_width(banner_text, banner_size, banner_weight)
+        + text_width(status, status_size, status_weight)
+        + px(120)
+        > width
+    ):
+        banner_size -= 0.05
+
+    banner_y = banner_bottom // 2 + px(14)
+    put_text(banner_text, px(28), banner_y, banner_size, COLOR_ACCENT, banner_weight)
+    status_x = max(px(8), width - px(28) - text_width(status, status_size, status_weight))
+    cv2.circle(
+        frame,
+        (max(px(8), status_x - px(16)), banner_y - px(8)),
+        max(2, px(6)),
+        status_color,
+        -1,
+    )
+    put_text(status, status_x, banner_y, status_size, status_color, status_weight)
+
+    # 2) الإشارة الحالية بحجم كبير في المنتصف
+    sign_top = banner_bottom
+    sign_bottom = max(sign_top + px(40), px(430))
+    panel(sign_top, sign_bottom, 0.55)
+
+    if mode == "words":
+        big_arabic = WORD_TO_ARABIC.get(prediction, "") if prediction else ""
+    else:
+        big_arabic = FOLDER_TO_ARABIC.get(prediction, "") if prediction else ""
+
+    drew_big = False
+    if big_arabic:
+        drew_big = _draw_arabic_text(
+            frame,
+            big_arabic,
+            px(40),
+            sign_top + px(8),
+            width - px(40),
+            sign_bottom - px(8),
+            align="center",
+            height_factor=1.0,
+        )
+
+    if not drew_big:
+        label = (prediction or "--").upper()
+        size = 3.2 * scale
+        weight = max(2, px(6))
+        while size > 0.6 and text_width(label, size, weight) > width - px(160):
+            size -= 0.1
+        baseline = (sign_top + sign_bottom) // 2 + px(40)
+        put_text(
+            label,
+            (width - text_width(label, size, weight)) // 2,
+            baseline,
+            size,
+            COLOR_TEXT,
+            weight,
+        )
+
+    # 3) شريط الثقة — يعكس قيمة الثقة الحقيقية من الموديل
+    confidence = max(0.0, min(1.0, confidence))
+    confidence_threshold = max(0.0, min(1.0, confidence_threshold))
+    bar_left, bar_right = px(48), width - px(48)
+    bar_top, bar_bottom = px(472), px(494)
+    label_y = px(462)
+    panel(px(430), px(500), 0.75)
+
+    put_text(
+        f"CONFIDENCE: {confidence:.0%}",
+        bar_left,
+        label_y,
+        0.72 * scale,
+        COLOR_TEXT,
+        max(1, px(2)),
+    )
+    threshold_text = f"THRESHOLD: {confidence_threshold:.0%}"
+    threshold_weight = max(1, px(1))
+    put_text(
+        threshold_text,
+        max(bar_left, bar_right - text_width(threshold_text, 0.55 * scale, threshold_weight)),
+        label_y,
+        0.55 * scale,
+        COLOR_TEXT_DIM,
+        threshold_weight,
+    )
+
+    cv2.rectangle(frame, (bar_left, bar_top), (bar_right, bar_bottom), COLOR_TRACK, -1)
     fill_right = bar_left + round((bar_right - bar_left) * confidence)
     if fill_right > bar_left:
-        bar_color = (
-            (70, 220, 110)
-            if confidence >= confidence_threshold
-            else (0, 175, 255)
-        )
-        cv2.rectangle(
-            frame, (bar_left, max(0, bar_y - bar_height)), (fill_right, bar_y),
-            bar_color, -1,
-        )
+        bar_color = COLOR_OK if confidence >= confidence_threshold else COLOR_WARN
+        cv2.rectangle(frame, (bar_left, bar_top), (fill_right, bar_bottom), bar_color, -1)
 
-    bottom_top = h - bottom_height
-    text_box_top = bottom_top + round(4 * scale)
-    text_box_bottom = bottom_top + round(48 * scale)
-    audio_y = min(h - 1, bottom_top + round(72 * scale))
-    command_y = min(h - 1, bottom_top + round(96 * scale))
+    threshold_x = bar_left + round((bar_right - bar_left) * confidence_threshold)
+    cv2.line(
+        frame,
+        (threshold_x, max(0, bar_top - px(4))),
+        (threshold_x, min(height - 1, bar_bottom + px(4))),
+        COLOR_TEXT_DIM,
+        max(1, px(2)),
+    )
 
-    if not arabic_text:
-        put_line("TEXT: --", bottom_top + round(30 * scale), (190, 195, 205))
-    elif not _draw_arabic_text(
-        frame, arabic_text, content_x, text_box_top, w - margin, text_box_bottom
-    ):
-        put_line(
-            f"TEXT (FALLBACK): {text_sequence or '--'}",
-            bottom_top + round(30 * scale),
-            (255, 220, 80),
-            from_end=True,
-        )
+    # 4) سطر النص المتكوّن (عربي من اليمين لليسار)
+    text_top = px(500)
+    text_bottom = max(text_top + px(40), px(645))
+    panel(text_top, text_bottom, 0.90)
 
     if stt_has_error:
-        speaker_state = "STT ERROR"
-        audio_color = (0, 140, 255)
+        audio_state, audio_color = "STT ERROR", COLOR_WARN
     elif has_stt_text:
-        speaker_state = "SPEECH TEXT READY"
-        audio_color = (0, 220, 220)
+        audio_state, audio_color = "SPEECH TEXT READY", COLOR_OK
     else:
-        speaker_state = "SPEECH WAITING"
-        audio_color = (180, 180, 180)
+        audio_state, audio_color = "SPEECH WAITING", COLOR_TEXT_DIM
 
-    put_line(
-        f"TTS: {'ON' if tts_active else 'OFF'} | "
-        f"STT: {'ON' if stt_active else 'OFF'} | {speaker_state}",
-        audio_y,
+    put_text(
+        f"TTS: {'ON' if tts_active else 'OFF'}  |  "
+        f"STT: {'ON' if stt_active else 'OFF'}  |  {audio_state}",
+        px(28),
+        text_top + px(24),
+        0.55 * scale,
         audio_color,
+        max(1, px(1)),
     )
-    put_line(
-        "Q: QUIT | M: MODE | C: CLEAR | SPACE: WORD | BKSP: DEL",
-        command_y,
-        (190, 195, 205),
+
+    if not arabic_text:
+        put_text(
+            "TEXT: --",
+            px(28),
+            text_top + px(92),
+            0.9 * scale,
+            COLOR_TEXT_DIM,
+            max(1, px(2)),
+        )
+    elif not _draw_arabic_text(
+        frame,
+        arabic_text,
+        px(28),
+        text_top + px(30),
+        width - px(28),
+        text_bottom - px(6),
+        height_factor=0.72,
+    ):
+        put_text(
+            f"TEXT (FALLBACK): {text_sequence or '--'}",
+            px(28),
+            text_top + px(92),
+            0.8 * scale,
+            COLOR_WARN,
+            max(1, px(2)),
+        )
+
+    # 5) تلميحات المفاتيح — كل اختصارات التشغيل القديمة كما هي
+    keys_top = px(652)
+    panel(keys_top, height, 0.90)
+    keys_size = 0.5 * scale
+    keys_weight = max(1, px(1))
+    put_text(
+        "Q: QUIT  |  M: MODE  |  C: CLEAR  |  SPACE: WORD  |  BKSP: DEL",
+        px(28),
+        keys_top + px(26),
+        keys_size,
+        COLOR_TEXT_DIM,
+        keys_weight,
     )
-    put_line(
-        "T: AUTOTTS | S: MICROPHONE | R: SPEAK SIGN",
-        min(h - 1, command_y + round(22 * scale)),
-        (190, 195, 205),
+    put_text(
+        "T: AUTOTTS  |  S: MICROPHONE  |  R: SPEAK SIGN",
+        px(28),
+        keys_top + px(50),
+        keys_size,
+        COLOR_TEXT_DIM,
+        keys_weight,
     )
+
+
+def _render_overlay_preview(output_path: str, width: int = 1280, height: int = 720) -> str:
+    """يرسم الواجهة على إطار اختباري (بدون كاميرا) ويحفظ الناتج كصورة PNG."""
+    frame = np.zeros((height, width, 3), dtype=np.uint8)
+    for y in range(height):
+        ratio = y / max(1, height - 1)
+        frame[y, :] = (
+            int(36 + 24 * ratio),
+            int(40 + 28 * ratio),
+            int(46 + 30 * ratio),
+        )
+
+    _draw_realtime_overlay(
+        frame,
+        hand_status="HAND DETECTED",
+        prediction="baa",
+        confidence=0.87,
+        text_sequence="baa alef lam meem",
+        arabic_text="مرحبا",
+        tts_active=True,
+        stt_active=False,
+        has_stt_text=False,
+        stt_has_error=False,
+        confidence_threshold=0.65,
+        mode="letters",
+    )
+
+    cv2.imwrite(output_path, frame)
+    return output_path
 
 
 def _create_app_window() -> None:
@@ -1030,4 +1211,14 @@ def run_realtime(
 
 
 if __name__ == "__main__":
-    run_realtime()
+    if "--preview" in sys.argv:
+        index = sys.argv.index("--preview")
+        output_path = (
+            sys.argv[index + 1]
+            if len(sys.argv) > index + 1
+            else os.path.join(PROJECT_ROOT, "ui_preview.png")
+        )
+        saved_path = _render_overlay_preview(output_path)
+        print(f"[Preview] تم حفظ صورة الواجهة في: {saved_path}")
+    else:
+        run_realtime()
