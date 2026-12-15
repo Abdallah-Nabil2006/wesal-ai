@@ -89,7 +89,7 @@ def test_app_window_is_resizable_and_keeps_aspect_ratio(monkeypatch):
             app_mod.WINDOW_NAME,
             app_mod.cv2.WINDOW_NORMAL,
         ),
-        (app_mod.WINDOW_NAME, 960, 720),
+        (app_mod.WINDOW_NAME, *app_mod._default_window_size()),
     ]
 
 

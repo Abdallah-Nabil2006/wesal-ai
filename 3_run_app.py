@@ -12,6 +12,7 @@
   T           — تشغيل/إيقاف Auto-Speak (TTS) لنص الإشارة
   S           — تشغيل/إيقاف الاستماع بالميكروفون (STT - يرسل الصوت لـ Google STT)
   R           — قراءة آخر جملة STT أو آخر كلمة بالصوت (TTS)
+  F           — ملء الشاشة / الرجوع إلى نافذة عادية
 
 خيارات سطر الأوامر:
   --preview out.png — يرسم الواجهة على إطار اختباري (بدون كاميرا) ويحفظها كصورة.
@@ -635,7 +636,7 @@ def _draw_realtime_overlay(
     if height < 2 or width < 2:
         return
 
-    scale = max(0.2, min(1.0, width / 1280.0, height / 720.0))
+    scale = max(0.2, min(width / 1280.0, height / 720.0))
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     def px(value: float) -> int:
@@ -797,10 +798,36 @@ def _render_overlay_preview(output_path: str, width: int = 1280, height: int = 7
     return output_path
 
 
+def _screen_size() -> tuple[int, int]:
+    """مقاس الشاشة بالبكسل إن أمكن قراءته، وإلا (0, 0)."""
+    try:
+        import tkinter
+
+        root = tkinter.Tk()
+        root.withdraw()
+        size = (root.winfo_screenwidth(), root.winfo_screenheight())
+        root.destroy()
+        return size
+    except Exception:
+        return 0, 0
+
+
+def _default_window_size() -> tuple[int, int]:
+    """نافذة تملأ معظم الشاشة بدون الدخول في وضع ملء الشاشة."""
+    screen_width, screen_height = _screen_size()
+    if screen_width <= 0 or screen_height <= 0:
+        return 1280, 720
+    return (
+        min(1600, round(screen_width * 0.86)),
+        min(900, round(screen_height * 0.86)),
+    )
+
+
 def _create_app_window() -> None:
-    """Create a resizable window without enabling fullscreen mode."""
+    """Create a resizable window that fills most of the screen."""
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, 960, 720)
+    width, height = _default_window_size()
+    cv2.resizeWindow(WINDOW_NAME, width, height)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
@@ -938,11 +965,12 @@ def run_realtime(
                 print("=" * 62)
                 print("       Wesal AI — تواصل ثنائي الاتجاه (جاهز للتشغيل)")
                 print("=" * 62)
-                print("Q: خروج | M: تبديل الوضع | C: مسح | Space: مسافة | Backspace: حذف")
+                print("Q: خروج | M: تبديل الوضع | C: مسح | F: ملء الشاشة | Space: مسافة | Backspace: حذف")
                 print("T: TTS | S: STT | R: قراءة")
                 print("=" * 62)
 
                 last_printed_text = ""
+                fullscreen = False
                 prev_text = ""
                 last_printed_stt_status = ""
                 last_spoken_word = ""
@@ -1068,6 +1096,19 @@ def run_realtime(
                         word_tracker.reset()
                         last_spoken_word = ""
                         print(f"\n[Mode] تم التبديل إلى وضع: {next_mode.upper()}")
+
+                    elif key == ord("f"):
+                        fullscreen = not fullscreen
+                        cv2.setWindowProperty(
+                            WINDOW_NAME,
+                            cv2.WND_PROP_FULLSCREEN,
+                            cv2.WINDOW_FULLSCREEN
+                            if fullscreen
+                            else cv2.WINDOW_NORMAL,
+                        )
+                        print(
+                            f"\n[Display] {'ملء الشاشة' if fullscreen else 'نافذة عادية'}"
+                        )
 
                     elif key == ord("c"):
                         dedup.clear()
