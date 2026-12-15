@@ -111,13 +111,67 @@ def test_ui_scale_adapts_with_the_window_then_stops_growing(width, height, expec
 @pytest.mark.parametrize(
     "width,height", [(1920, 1080), (1366, 768), (1280, 720), (2560, 1440)]
 )
+def test_camera_pane_matches_the_feed_aspect_and_leaves_no_dead_space(width, height):
+    app_mod = importlib.import_module("3_run_app")
+    camera_frame = np.full((480, 640, 3), 255, dtype=np.uint8)
+
+    canvas = app_mod._compose_display(
+        camera_frame,
+        display_size=(width, height),
+        stage=app_mod.STAGE_LIVE,
+        hand_status="HAND DETECTED",
+        prediction="baa",
+        text_sequence="baa",
+        arabic_text="مرحبا",
+    )
+
+    panel_left, panel_right = app_mod._panel_bounds(width, height, 640 / 480)
+    assert panel_left == round(height * 4 / 3)
+    assert panel_right - panel_left >= round(width * app_mod.MIN_PANEL_WIDTH_RATIO)
+    assert np.all(canvas[:, :panel_left] == 255)
+
+
+@pytest.mark.parametrize(
+    "width,height", [(1920, 1080), (1366, 768), (1280, 720), (2560, 1440)]
+)
 def test_camera_pane_stays_clearly_larger_than_the_panel(width, height):
     app_mod = importlib.import_module("3_run_app")
-    panel_left, panel_right = app_mod._panel_bounds(width)
+    panel_left, panel_right = app_mod._panel_bounds(width, height, 4 / 3)
     camera_width = panel_left
     panel_width = panel_right - panel_left
 
-    assert camera_width > panel_width * 1.8
+    assert camera_width >= panel_width * 2.5
+
+
+def test_wide_camera_feed_is_shown_whole_instead_of_cropped(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    # إطار 16:9 بإطار أحمر رفيع حول الحواف: لو انقصّ طرفه اختفى الأحمر
+    camera_frame = np.full((720, 1280, 3), 255, dtype=np.uint8)
+    camera_frame[:4, :] = (0, 0, 255)
+    camera_frame[-4:, :] = (0, 0, 255)
+    camera_frame[:, :4] = (0, 0, 255)
+    camera_frame[:, -4:] = (0, 0, 255)
+
+    canvas = app_mod._compose_display(
+        camera_frame,
+        display_size=(1920, 1080),
+        stage=app_mod.STAGE_LIVE,
+        hand_status="HAND DETECTED",
+        prediction="baa",
+        text_sequence="baa",
+        arabic_text="مرحبا",
+    )
+
+    panel_left, _ = app_mod._panel_bounds(1920, 1080, 1280 / 720)
+    pane = canvas[:, :panel_left]
+    mid_row = pane[pane.shape[0] // 2]
+    red = np.array([0, 0, 255], dtype=np.uint8)
+
+    # الحواف الحمراء اليمنى واليسرى موجودة، أي أن الصورة لم تُقصّ
+    assert np.array_equal(mid_row[0], red)
+    assert np.array_equal(mid_row[-1], red)
+    # والباقي فراغ بلون اللوحة، لا أسود
+    assert not np.any(np.all(pane == 0, axis=2))
 
 
 def test_legend_keeps_every_row_inside_the_panel(monkeypatch):

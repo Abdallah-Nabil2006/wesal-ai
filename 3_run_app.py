@@ -130,10 +130,12 @@ COLOR_BAD = (96, 96, 220)
 COLOR_HINT = (120, 118, 114)
 COLOR_CHIP = (52, 46, 42)
 
-# نسبة عرض لوحة الواجهة من عرض النافذة (الكاميرا تأخذ الباقي)
-# 0.34 تترك للكاميرا ثلثي العرض فتبقى هي المشهد الأساسي،
-# وتظل اللوحة واسعة بما يكفي للجملة ودليل المفاتيح
+# نسبة عرض لوحة الواجهة عندما لا تكون أبعاد صورة الكاميرا معروفة بعد
 PANEL_WIDTH_RATIO = 0.34
+# أقل عرض مسموح للوحة من عرض النافذة: تحته تصبح الجملة والدليل مضغوطين
+MIN_PANEL_WIDTH_RATIO = 0.25
+# أقصى نسبة من عرض صورة الكاميرا يمكن قصّها لتغطية المنطقة بلا فراغ ميت
+MAX_CAMERA_CROP_RATIO = 0.08
 
 # حدود مقياس الواجهة: العناصر تبقى بحجم مقروء على أي شاشة
 # بدل أن تتضخم كلما زادت دقة الشاشة
@@ -733,10 +735,24 @@ def _ui_scale(width: int, height: int) -> float:
     return max(MIN_UI_SCALE, min(MAX_UI_SCALE, raw))
 
 
-def _panel_bounds(width: int) -> tuple[int, int]:
-    """حدود لوحة الواجهة على يمين الإطار: (البداية، النهاية)."""
-    panel_width = max(1, round(width * PANEL_WIDTH_RATIO))
-    return max(0, width - panel_width), width
+def _panel_bounds(
+    width: int, height: int = 0, frame_aspect: float = 0.0
+) -> tuple[int, int]:
+    """حدود لوحة الواجهة على يمين الإطار: (البداية، النهاية).
+
+    منطقة الكاميرا تأخذ أكبر مساحة ممكنة دون فراغ ميت: عرضها يُحسب من أبعاد
+    صورة الكاميرا الحقيقية (``frame_aspect`` = العرض/الطول) بدل نسبة ثابتة،
+    فتملأ الصورة ارتفاع النافذة كله بلا أشرطة سوداء فوقها أو تحتها. ولو كان
+    ذلك سيضغط اللوحة تحت حدها الأدنى، تُثبَّت اللوحة عنده.
+    """
+    if height > 0 and frame_aspect > 0:
+        ideal_camera = round(height * frame_aspect)
+        min_panel = max(1, round(width * MIN_PANEL_WIDTH_RATIO))
+        camera_width = min(ideal_camera, width - min_panel)
+    else:
+        camera_width = round(width * (1.0 - PANEL_WIDTH_RATIO))
+    camera_width = max(1, min(width - 1, camera_width))
+    return camera_width, width
 
 
 def _draw_start_screen(frame) -> None:
@@ -900,6 +916,7 @@ def _draw_realtime_overlay(
     arabic_text: str,
     mode: str = "letters",
     speaking: bool = False,
+    frame_aspect: float = 0.0,
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
@@ -910,7 +927,7 @@ def _draw_realtime_overlay(
     if height < 2 or width < 2:
         return
 
-    panel_left, panel_right = _panel_bounds(width)
+    panel_left, panel_right = _panel_bounds(width, height, frame_aspect)
     panel_width = panel_right - panel_left
     if panel_width <= 4:
         return
@@ -1059,11 +1076,15 @@ def _compose_display(camera_frame, display_size=None, stage=STAGE_LIVE, **ui) ->
     canvas = np.empty((height, width, 3), dtype=np.uint8)
     canvas[:] = COLOR_PANEL
 
-    panel_left, _ = _panel_bounds(width)
+    frame_height, frame_width = camera_frame.shape[:2]
+    frame_aspect = frame_width / frame_height if frame_height > 0 else 0.0
+    panel_left, _ = _panel_bounds(width, height, frame_aspect)
     if panel_left > 0:
-        canvas[:, :panel_left] = _fit_frame(camera_frame, panel_left, height)
+        canvas[:, :panel_left] = _fit_camera_to_pane(
+            camera_frame, panel_left, height
+        )
 
-    _draw_realtime_overlay(canvas, **ui)
+    _draw_realtime_overlay(canvas, frame_aspect=frame_aspect, **ui)
     return canvas
 
 
@@ -1078,12 +1099,10 @@ def _render_overlay_preview(
     mode: str = "letters",
 ) -> str:
     """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
-    panel_left, _ = _panel_bounds(width)
-    camera_width = max(2, panel_left)
-
-    frame = np.zeros((height, camera_width, 3), dtype=np.uint8)
-    for y in range(height):
-        ratio = y / max(1, height - 1)
+    # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
+    frame = np.zeros((720, 960, 3), dtype=np.uint8)
+    for y in range(720):
+        ratio = y / 719
         frame[y, :] = (
             int(36 + 24 * ratio),
             int(40 + 28 * ratio),
@@ -1163,21 +1182,77 @@ def _window_size() -> tuple[int, int]:
     return window_width, window_height
 
 
-def _fit_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+def _resize_frame(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """يغيّر مقاس الإطار بأفضل طريقة: تنعيم عند التصغير وحدّة عند التكبير.
+
+    صورة الكاميرا تُكبَّر لتملأ منطقتها، فالتكبير بالـ CUBIC يطلع أنقى من
+    الـ AREA (تكلفته حوالي 0.1 مللي ثانية على 640x480).
+    """
+    frame_height, frame_width = frame.shape[:2]
+    shrinking = width < frame_width or height < frame_height
+    interpolation = cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
+    return cv2.resize(frame, (width, height), interpolation=interpolation)
+
+
+def _fit_frame(
+    frame: np.ndarray,
+    target_width: int,
+    target_height: int,
+    fill: tuple | None = None,
+) -> np.ndarray:
     """يحوّل الإطار لمقاس الهدف مع الحفاظ على النسبة (أشرطة سوداء عند اللزوم)."""
     frame_height, frame_width = frame.shape[:2]
     scale = min(target_width / frame_width, target_height / frame_height)
     new_width = max(1, round(frame_width * scale))
     new_height = max(1, round(frame_height * scale))
-    resized = cv2.resize(
-        frame, (new_width, new_height), interpolation=cv2.INTER_AREA
-    )
+    resized = _resize_frame(frame, new_width, new_height)
 
-    canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    if fill is None:
+        canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    else:
+        canvas = np.empty((target_height, target_width, 3), dtype=np.uint8)
+        canvas[:] = fill
     left = (target_width - new_width) // 2
     top = (target_height - new_height) // 2
     canvas[top:top + new_height, left:left + new_width] = resized
     return canvas
+
+
+def _fill_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+    """يكبّر الإطار ليغطي المنطقة بالكامل ثم يقص الفائض من الجانبين."""
+    frame_height, frame_width = frame.shape[:2]
+    scale = max(target_width / frame_width, target_height / frame_height)
+    new_width = max(target_width, round(frame_width * scale))
+    new_height = max(target_height, round(frame_height * scale))
+    resized = _resize_frame(frame, new_width, new_height)
+    left = (new_width - target_width) // 2
+    top = (new_height - target_height) // 2
+    return resized[top:top + target_height, left:left + target_width].copy()
+
+
+def _fit_camera_to_pane(
+    frame: np.ndarray, pane_width: int, pane_height: int
+) -> np.ndarray:
+    """يضع صورة الكاميرا في منطقة الكاميرا بأكبر حجم وأقل قصّ ممكن.
+
+    لما تكون المنطقة بنفس أبعاد الصورة تملاها بالكامل: لا فراغ ميت ولا قصّ.
+    ولو كانت أضيق نقصّ من الجانبين بشرط ألا يتجاوز القصّ الحد المسموح، وإلا
+    نعرض الصورة كاملة مع أشرطة صغيرة بدل أن تُقطع يد الناطق من الحافة.
+    """
+    frame_height, frame_width = frame.shape[:2]
+    if frame_width <= 0 or frame_height <= 0 or pane_width <= 0 or pane_height <= 0:
+        return frame
+
+    frame_aspect = frame_width / frame_height
+    pane_aspect = pane_width / pane_height
+
+    # نسبة القصّ لو غطّت الصورة المنطقة بالكامل، في البعدين
+    scale = max(pane_width / frame_width, pane_height / frame_height)
+    crop_x = max(0.0, 1.0 - pane_width / (frame_width * scale))
+    crop_y = max(0.0, 1.0 - pane_height / (frame_height * scale))
+    if max(crop_x, crop_y) <= MAX_CAMERA_CROP_RATIO + 1e-6:
+        return _fill_frame(frame, pane_width, pane_height)
+    return _fit_frame(frame, pane_width, pane_height, fill=COLOR_PANEL)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
