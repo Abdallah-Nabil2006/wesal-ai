@@ -77,6 +77,25 @@ class Deduplicator:
 
         return self.text
 
+    def add_word(self, word: str):
+        """يضيف كلمة كاملة للجملة كوحدة واحدة (مسار الكلمات أو التتابع)."""
+        word = (word or "").strip()
+        if not word:
+            return self.text
+
+        if self.text and not self.text.endswith(" "):
+            self.text += " "
+        self.text += word + " "
+
+        self.last_added_char = None
+        self.candidate_char = None
+        self.candidate_frames = 0
+        self.release_frames = 0
+        self._released = False
+        self._release_timestamp = None
+
+        return self.text
+
     def add_space(self):
         if self.text and not self.text.endswith(" "):
             self.text += " "

@@ -250,7 +250,10 @@ def test_realtime_overlay_empty_arabic_text_does_not_show_fallback(monkeypatch):
 def test_words_window_collects_a_whole_sign_then_resamples_before_predicting():
     app_mod = importlib.import_module("3_run_app")
     state = app_mod.AppState()
-    assert state.get_mode() == "letters"
+    assert state.get_mode() == "auto"
+    assert state.cycle_mode() == "letters"
+    assert state.cycle_mode() == "words"
+    assert state.cycle_mode() == "auto"
 
     state.set_mode("words")
     assert state.get_mode() == "words"
@@ -460,3 +463,53 @@ def test_transcript_keeps_only_the_newest_lines():
     assert 0 < len(lines) <= 3
     assert text.split()[-1] in lines[-1]
     assert "أهلاً" not in " ".join(lines)
+
+
+def test_cascade_prefers_a_confident_word_and_holds_the_letters():
+    app_mod = importlib.import_module("3_run_app")
+    from src.nlp.deduplicator import Deduplicator
+
+    dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+    merger = app_mod.CascadeMerger(dedup, suppress_frames=3)
+
+    # كلمة بثقة كافية: بتتضاف كوحدة، والحروف بتتوقف بعدها
+    text, spoken, source = merger.update("ا", 0.99, "السلام عليكم", 0.91, True)
+    assert source == "words"
+    assert spoken == "السلام عليكم"
+    assert text.strip() == "السلام عليكم"
+
+    # الحروف ما بتتضافش وهي مكبوتة
+    for _ in range(3):
+        text, spoken, source = merger.update("ب", 0.99, "", 0.0, False)
+        assert source == "words"
+        assert spoken == ""
+        assert "ب" not in text
+
+    # بعد الكبت الحروف بترجع تتجمّع في نفس الجملة
+    text, spoken, source = merger.update("ب", 0.99, "", 0.0, False)
+    assert source == "letters"
+    assert text.strip() == "السلام عليكم ب"
+
+
+def test_cascade_ignores_a_word_below_the_confidence_threshold():
+    app_mod = importlib.import_module("3_run_app")
+    from src.nlp.deduplicator import Deduplicator
+
+    dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+    merger = app_mod.CascadeMerger(dedup, suppress_frames=2)
+
+    text, spoken, source = merger.update("ت", 0.99, "شكراً", 0.10, True)
+
+    assert source == "letters"
+    assert spoken == ""
+    assert text == "ت"
+
+
+def test_add_word_appends_a_space_separated_unit():
+    from src.nlp.deduplicator import Deduplicator
+
+    dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+    dedup.update("ا", 0.99)
+
+    assert dedup.add_word("شكراً") == "ا شكراً "
+    assert dedup.add_word("") == "ا شكراً "

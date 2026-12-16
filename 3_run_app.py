@@ -85,6 +85,10 @@ WORD_COOLDOWN_FRAMES = 15   # فاصل بعد كل كلمة عشان ما تتك
 WORD_MOTION_THRESHOLD = SEQUENCE_MOTION_THRESHOLD
 WORD_SPEAK_COOLDOWN_S = 2.0
 WORD_CONFIDENCE_THRESHOLD = 0.35
+# في الوضع التلقائي: بعد ما الكلمة تتقري، الحروف بتتوقف لحظات عشان نفس
+# الإشارة ما تتسجلش كلمة وحروف مع بعض
+WORD_LETTER_SUPPRESS_FRAMES = 20
+CASCADE_MODES = ("auto", "letters", "words")
 
 FOLDER_TO_ARABIC = {
     "alef": "ا", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
@@ -117,7 +121,7 @@ CONTROL_LEGEND = (
     ("SPACE", "Space between words"),
     ("R", "Speak the sentence"),
     ("C", "Clear and start again"),
-    ("M", "Letters / words mode"),
+    ("M", "Auto / letters / words"),
     ("BACKSPACE", "Delete last letter"),
     ("T", "Auto-speak on / off"),
     ("S", "Microphone on / off"),
@@ -476,6 +480,63 @@ class WordWindowTracker:
         return label, arabic_word, confidence, True
 
 
+class CascadeMerger:
+    """يدمج مسار الكلمات ومسار الحروف في جملة واحدة، بالكلمة الأول.
+
+    الكلمة بتاخد الأولوية: لو موديل الكلمات طلّع كلمة بثقة كافية، بتتضاف
+    للجملة كوحدة واحدة، والحروف بتتوقف شوية عشان نفس الإشارة ما تتسجلش
+    كلمة وحروف مع بعض. ولو مفيش كلمة، الحروف بتتجمّع زي ما هي.
+    """
+
+    def __init__(
+        self,
+        dedup,
+        confidence_threshold: float = WORD_CONFIDENCE_THRESHOLD,
+        suppress_frames: int = WORD_LETTER_SUPPRESS_FRAMES,
+    ):
+        self.dedup = dedup
+        self.confidence_threshold = confidence_threshold
+        self.suppress_frames = max(0, suppress_frames)
+        self._suppress_left = 0
+        self.last_source = "letters"
+
+    def reset(self) -> None:
+        self._suppress_left = 0
+        self.last_source = "letters"
+
+    def update(
+        self,
+        letter_char: str | None,
+        letter_confidence: float,
+        word_arabic: str,
+        word_confidence: float,
+        word_triggered: bool,
+    ) -> tuple[str, str, str]:
+        """يفرّغ فريم واحد ويرجّع (نص الجملة، الوحدة اللي تتكلم، مصدر الفريم)."""
+        spoken = ""
+        source = "letters"
+
+        if (
+            word_triggered
+            and word_arabic
+            and word_confidence >= self.confidence_threshold
+        ):
+            self.dedup.add_word(word_arabic)
+            self._suppress_left = self.suppress_frames
+            spoken = word_arabic
+            source = "words"
+        elif self._suppress_left > 0:
+            # الكلمة اتسجلت للتو: بنفكّي حالة الحروف بدل ما نضيف حرف من نفس الإشارة
+            self._suppress_left -= 1
+            self.dedup.update(None)
+            source = "words"
+        else:
+            self.dedup.update(letter_char, letter_confidence)
+
+        self.last_source = source
+        return self.dedup.get_text(), spoken, source
+
+
 # ---------------------------------------------------------------------------
 # AppState — حالة التطبيق المشتركة بين الخيوط
 # ---------------------------------------------------------------------------
@@ -486,7 +547,7 @@ class AppState:
     def __init__(self):
         self._lock = threading.Lock()
         self.sign_text: str = ""
-        self.mode: str = "letters"
+        self.mode: str = "auto"
         self.stt_text: str = ""
         self.stt_status: str = ""
         self.stt_has_error: bool = False
@@ -502,7 +563,15 @@ class AppState:
 
     def set_mode(self, mode: str) -> None:
         with self._lock:
-            self.mode = mode if mode in ("letters", "words") else "letters"
+            self.mode = mode if mode in CASCADE_MODES else "auto"
+
+    def cycle_mode(self) -> str:
+        """يبدّل بين الأوضاع التلاتة: تلقائي ← حروف ← كلمات ← تلقائي."""
+        with self._lock:
+            order = ("auto", "letters", "words")
+            current = self.mode if self.mode in order else "auto"
+            self.mode = order[(order.index(current) + 1) % len(order)]
+            return self.mode
 
     def get_mode(self) -> str:
         with self._lock:
@@ -1178,6 +1247,7 @@ def _draw_realtime_overlay(
     speaking: bool = False,
     frame_aspect: float = 0.0,
     speech_text: str = "",
+    word_status: str = "",
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
@@ -1248,9 +1318,23 @@ def _draw_realtime_overlay(
     put_text(status, status_x, brand_y, status_size, status_color, status_weight)
 
     # 2) الوضع + مؤشر النطق
-    mode_label = "WORDS MODE" if mode == "words" else "LETTERS MODE"
+    mode_label = {
+        "words": "WORDS MODE",
+        "auto": "AUTO MODE",
+    }.get(mode, "LETTERS MODE")
     mode_y = brand_y + px(34)
     put_text(mode_label, content_left, mode_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
+    if word_status:
+        # القناة اللي بتشتغل دلوقتي في الوضع التلقائي: كلمة ولا حروف
+        mode_width = text_width(mode_label, 0.44 * scale, max(1, px(1)))
+        put_text(
+            f"· {word_status}",
+            content_left + mode_width + px(10),
+            mode_y,
+            0.34 * scale,
+            COLOR_HINT,
+            max(1, px(1)),
+        )
     if speaking:
         speaking_text = "SPEAKING"
         put_text(
@@ -1373,6 +1457,7 @@ def _render_overlay_preview(
     prediction: str = "baa",
     mode: str = "letters",
     speech_text: str = "",
+    word_status: str = "",
 ) -> str:
     """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
     # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
@@ -1396,6 +1481,7 @@ def _render_overlay_preview(
         mode=mode,
         speaking=speaking,
         speech_text=speech_text,
+        word_status=word_status,
     )
     cv2.imwrite(output_path, display)
     return output_path
@@ -1607,6 +1693,7 @@ def run_realtime(
             repeat_delay=0.5,
         )
         word_tracker = WordWindowTracker()
+        merger = CascadeMerger(dedup)
         tts = None
         stt = None
         stt_available = False
@@ -1653,7 +1740,7 @@ def run_realtime(
                 print("=" * 62)
                 print("       Wesal AI — تواصل ثنائي الاتجاه (جاهز للتشغيل)")
                 print("=" * 62)
-                print("Q: خروج | M: تبديل الوضع | C: مسح | F: ملء الشاشة | Space: مسافة | Backspace: حذف")
+                print("Q: خروج | M: تلقائي/حروف/كلمات | C: مسح | F: ملء الشاشة | Space: مسافة | Backspace: حذف")
                 print("T: TTS | S: STT | R: قراءة")
                 print("=" * 62)
 
@@ -1706,6 +1793,7 @@ def run_realtime(
                     pred_label = ""
                     conf = 0.0
                     new_word = ""
+                    channel_note = ""
 
                     if current_mode == "words":
                         if words_estimator is None:
@@ -1731,6 +1819,72 @@ def run_realtime(
 
                         current_text = state.get_sign_text()
                         english_seq = pred_label
+                    elif current_mode == "auto":
+                        # الوضع التلقائي: الموديلين بيشتغلوا مع بعض — الكلمة
+                        # الأول، ولو مفيش كلمة الحروف بتكمّل في نفس الجملة
+                        letter_label = ""
+                        letter_conf = 0.0
+                        if features is not None:
+                            letter_label, letter_conf = clf.predict_with_confidence(
+                                features[:63]
+                            )
+                        arabic_char = (
+                            FOLDER_TO_ARABIC.get(letter_label, letter_label)
+                            if letter_label
+                            else None
+                        )
+
+                        if words_estimator is None:
+                            word_label, word_arabic = "", ""
+                            word_conf, word_triggered = 0.0, False
+                        else:
+                            (
+                                word_label,
+                                word_arabic,
+                                word_conf,
+                                word_triggered,
+                            ) = word_tracker.push_and_maybe_predict(
+                                features, words_estimator
+                            )
+
+                        current_text, spoken_unit, source = merger.update(
+                            arabic_char,
+                            letter_conf,
+                            word_arabic,
+                            word_conf,
+                            word_triggered,
+                        )
+                        state.set_sign_text(current_text)
+                        channel_note = source.upper()
+
+                        if source == "words" and word_label:
+                            pred_label = word_label
+                            conf = word_conf
+                            new_word = spoken_unit
+                            hand_status = (
+                                "HAND DETECTED"
+                                if word_conf >= WORD_CONFIDENCE_THRESHOLD
+                                else "UNCERTAIN"
+                            )
+                        else:
+                            pred_label = letter_label
+                            conf = letter_conf
+                            if features is None:
+                                hand_status = "NO HAND"
+                            elif letter_conf >= dedup.confidence_threshold:
+                                hand_status = "HAND DETECTED"
+                            else:
+                                hand_status = "UNCERTAIN"
+
+                            if current_text != current_text.rstrip():
+                                parts = current_text.split()
+                                if len(parts) > spoken_word_count:
+                                    new_word = parts[-1]
+                                    spoken_word_count = len(parts)
+
+                        english_seq = " ".join(
+                            ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
+                        )
                     else:
                         if features is not None:
                             pred_label, conf = clf.predict_with_confidence(features)
@@ -1772,7 +1926,7 @@ def run_realtime(
                     # والكلمة الجديدة تلغي ما قبلها وتوقف ما يُنطق الآن.
                     if started and tts is not None and tts.auto_speak:
                         unit = ""
-                        if current_mode == "words":
+                        if current_mode in ("words", "auto"):
                             unit = new_word
                         elif current_text != current_text.rstrip():
                             parts = current_text.split()
@@ -1795,6 +1949,7 @@ def run_realtime(
                             mode=current_mode,
                             speaking=bool(tts is not None and tts.is_speaking()),
                             speech_text=stt_text,
+                            word_status=channel_note,
                         ),
                     )
 
@@ -1821,10 +1976,10 @@ def run_realtime(
                         break
 
                     elif key == ord("m"):
-                        next_mode = "words" if state.get_mode() == "letters" else "letters"
-                        state.set_mode(next_mode)
+                        next_mode = state.cycle_mode()
                         word_tracker.reset()
-                        print(f"\n[Mode] تم التبديل إلى وضع: {next_mode.upper()}")
+                        merger.reset()
+                        print(f"\n[Mode] الوضع الحالي: {next_mode.upper()}")
 
                     elif key == ord("f"):
                         fullscreen = not fullscreen
@@ -1938,6 +2093,7 @@ if __name__ == "__main__":
         for flag, key in (
             ("--arabic-text", "arabic_text"),
             ("--speech-text", "speech_text"),
+            ("--word-status", "word_status"),
             ("--prediction", "prediction"),
             ("--mode", "mode"),
             ("--width", "width"),
