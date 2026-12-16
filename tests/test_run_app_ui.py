@@ -460,3 +460,46 @@ def test_transcript_keeps_only_the_newest_lines():
     assert 0 < len(lines) <= 3
     assert text.split()[-1] in lines[-1]
     assert "أهلاً" not in " ".join(lines)
+
+
+def test_words_mode_shows_the_window_status_on_screen(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    drawn = []
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, org, *a, **k: drawn.append(text) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((1080, 1920, 3), dtype=np.uint8),
+        hand_status="HAND DETECTED",
+        prediction="salam",
+        text_sequence="salam",
+        arabic_text="السلام عليكم",
+        mode="words",
+        word_status="WATCHING 42/90",
+    )
+
+    assert any("WATCHING 42/90" in text for text in drawn)
+    assert any(text == "WORDS MODE" for text in drawn)
+
+
+def test_letters_mode_does_not_show_a_words_window_status(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+    drawn = []
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, org, *a, **k: drawn.append(text) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((1080, 1920, 3), dtype=np.uint8),
+        hand_status="HAND DETECTED",
+        prediction="alef",
+        text_sequence="alef",
+        arabic_text="ا",
+    )
+
+    assert not any("WATCHING" in text for text in drawn)

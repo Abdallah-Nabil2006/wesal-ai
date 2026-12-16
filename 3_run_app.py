@@ -1178,6 +1178,7 @@ def _draw_realtime_overlay(
     speaking: bool = False,
     frame_aspect: float = 0.0,
     speech_text: str = "",
+    word_status: str = "",
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
@@ -1251,6 +1252,17 @@ def _draw_realtime_overlay(
     mode_label = "WORDS MODE" if mode == "words" else "LETTERS MODE"
     mode_y = brand_y + px(34)
     put_text(mode_label, content_left, mode_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
+    if word_status:
+        # حالة نافذة الكلمات: بيجمع / مستني / جاهز — مفيدة في وضع التبديل اليدوي
+        mode_width = text_width(mode_label, 0.44 * scale, max(1, px(1)))
+        put_text(
+            f"· {word_status}",
+            content_left + mode_width + px(10),
+            mode_y,
+            0.34 * scale,
+            COLOR_HINT,
+            max(1, px(1)),
+        )
     if speaking:
         speaking_text = "SPEAKING"
         put_text(
@@ -1373,6 +1385,7 @@ def _render_overlay_preview(
     prediction: str = "baa",
     mode: str = "letters",
     speech_text: str = "",
+    word_status: str = "",
 ) -> str:
     """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
     # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
@@ -1396,6 +1409,7 @@ def _render_overlay_preview(
         mode=mode,
         speaking=speaking,
         speech_text=speech_text,
+        word_status=word_status,
     )
     cv2.imwrite(output_path, display)
     return output_path
@@ -1795,6 +1809,11 @@ def run_realtime(
                             mode=current_mode,
                             speaking=bool(tts is not None and tts.is_speaking()),
                             speech_text=stt_text,
+                            word_status=(
+                                word_tracker.status_note
+                                if current_mode == "words"
+                                else ""
+                            ),
                         ),
                     )
 
@@ -1938,6 +1957,7 @@ if __name__ == "__main__":
         for flag, key in (
             ("--arabic-text", "arabic_text"),
             ("--speech-text", "speech_text"),
+            ("--word-status", "word_status"),
             ("--prediction", "prediction"),
             ("--mode", "mode"),
             ("--width", "width"),
