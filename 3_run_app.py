@@ -92,7 +92,7 @@ WORD_TO_ARABIC = {
     "headache": "صداع",
     "my_name": "اسمي",
     "no": "لا",
-    "ok": "اه",
+    "ok": "نعم",
     "pain": "ألم",
     "salam": "السلام عليكم",
     "thank_you": "شكراً",
