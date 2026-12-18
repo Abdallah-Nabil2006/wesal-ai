@@ -290,30 +290,15 @@ def _load_words_artifact(words_model_path: str = WORDS_MODEL_PATH):
         return pickle.load(fh)
 
 
-def _set_single_thread_inference(estimator) -> None:
-    """يضبط n_jobs=1 على الموديل أو خطوات الـ Pipeline لتفادي تأخير التنبؤ الفردي."""
-    if estimator is None:
-        return
-    if hasattr(estimator, "named_steps") and hasattr(estimator.named_steps, "values"):
-        for step in estimator.named_steps.values():
-            if hasattr(step, "n_jobs"):
-                step.n_jobs = 1
-    if hasattr(estimator, "n_jobs"):
-        estimator.n_jobs = 1
-
-
 def _extract_model_estimator(artifact):
     """يستخرج الـ estimator سواء كان الكائن موديل مباشر أو dict يحتوي عليه."""
     if artifact is None:
         return None
-    estimator = artifact
     if isinstance(artifact, dict):
         for key in ("pipeline", "model", "estimator", "classifier"):
             if key in artifact and artifact[key] is not None:
-                estimator = artifact[key]
-                break
-    _set_single_thread_inference(estimator)
-    return estimator
+                return artifact[key]
+    return artifact
 
 
 def _append_word_to_text(existing_text: str, word: str) -> str:

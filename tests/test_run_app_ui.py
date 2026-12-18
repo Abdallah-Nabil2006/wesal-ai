@@ -464,7 +464,7 @@ def test_transcript_keeps_only_the_newest_lines():
     assert "أهلاً" not in " ".join(lines)
 
 
-def test_extract_model_estimator_sets_n_jobs_to_one():
+def test_extract_model_estimator_preserves_n_jobs():
     from sklearn.ensemble import ExtraTreesClassifier
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import StandardScaler
@@ -474,7 +474,7 @@ def test_extract_model_estimator_sets_n_jobs_to_one():
     direct = ExtraTreesClassifier(n_estimators=2, n_jobs=-1)
     extracted_direct = app_mod._extract_model_estimator(direct)
     assert extracted_direct is direct
-    assert extracted_direct.n_jobs == 1
+    assert extracted_direct.n_jobs == -1
 
     pipe = Pipeline([
         ("scaler", StandardScaler()),
@@ -482,7 +482,7 @@ def test_extract_model_estimator_sets_n_jobs_to_one():
     ])
     extracted_pipe = app_mod._extract_model_estimator({"pipeline": pipe})
     assert extracted_pipe is pipe
-    assert extracted_pipe.named_steps["clf"].n_jobs == 1
+    assert extracted_pipe.named_steps["clf"].n_jobs == -1
 
 
 def test_start_screen_skips_inference_and_text_mutation(monkeypatch):
