@@ -12,6 +12,11 @@
   T           — تشغيل/إيقاف Auto-Speak (TTS) لنص الإشارة
   S           — تشغيل/إيقاف الاستماع بالميكروفون (STT - يرسل الصوت لـ Google STT)
   R           — قراءة آخر جملة STT أو آخر كلمة بالصوت (TTS)
+  F           — ملء الشاشة / الرجوع إلى نافذة عادية (يبدأ التطبيق بملء الشاشة)
+
+خيارات سطر الأوامر:
+  --preview out.png — يرسم شاشة من شاشات الخدمة على إطار اختباري ويحفظها كصورة.
+  --stage start|live|speaking — أي شاشة تُرسم مع --preview (الافتراضي live).
 """
 
 from collections import deque
@@ -19,6 +24,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import os
 import pickle
+import sys
 import threading
 import time
 import cv2
@@ -31,16 +37,26 @@ except ImportError:
 
 try:
     from PIL import Image, ImageDraw, ImageFont
+    from PIL import features as pil_features
     import arabic_reshaper
     from bidi.algorithm import get_display
     _ARABIC_RENDERING_AVAILABLE = True
+    # Pillow المبني مع libraqm يقوم بالتشكيل وترتيب الاتجاهين بنفسه.
+    _RAQM_AVAILABLE = bool(pil_features.check("raqm"))
 except ImportError:
     Image = ImageDraw = ImageFont = None
+    pil_features = None
     arabic_reshaper = None
     get_display = None
     _ARABIC_RENDERING_AVAILABLE = False
+    _RAQM_AVAILABLE = False
 
 from src.vision.hand_extractor import HandExtractor
+from src.vision.sequence_preprocessor import (
+    MOTION_THRESHOLD as SEQUENCE_MOTION_THRESHOLD,
+    TARGET_SEQUENCE_LENGTH,
+    process_sequence,
+)
 from src.models.static_classifier import StaticSignClassifier
 from src.nlp.deduplicator import Deduplicator
 from src.audio.tts import ArabicTTS
@@ -57,10 +73,16 @@ HAND_LANDMARKER_PATH = os.path.join("saved_models", "hand_landmarker.task")
 TRAIN_COMMAND = "python 2_train_model.py"
 TRAIN_WORDS_COMMAND = "python 5_train_words.py"
 
-WORD_SEQ_LEN = 30
+# نموذج الكلمات اتدرب على 30 إطار لكل إشارة بعد قصّ الصمت وإعادة التوزيع،
+# وعلى 65 قيمة لكل إطار: 63 لشكل اليد بعد التطبيع + إحداثيات الرسغ في الصورة.
+WORD_SEQ_LEN = TARGET_SEQUENCE_LENGTH
 WORD_FEATURE_DIM = 65
-WORD_SLIDING_STRIDE = 6
-WORD_MOTION_THRESHOLD = 0.015
+WORD_WINDOW_SECONDS = 3.0   # مدة الإشارة الواحدة اللي اتدرب عليها الموديل
+WORD_WINDOW_FRAMES = 90     # احتياطي لو لسه مقدرناش نقيس معدل إطارات الكاميرا
+WORD_MIN_FRAMES = 12        # أقل عدد إطارات قبل ما نحاول نتنبأ
+WORD_PAUSE_FRAMES = 10      # توقف قصير بعد الحركة يعني إن الإشارة خلصت
+WORD_COOLDOWN_FRAMES = 15   # فاصل بعد كل كلمة عشان ما تتكررش مرتين
+WORD_MOTION_THRESHOLD = SEQUENCE_MOTION_THRESHOLD
 WORD_SPEAK_COOLDOWN_S = 2.0
 WORD_CONFIDENCE_THRESHOLD = 0.35
 
@@ -81,7 +103,7 @@ WORD_TO_ARABIC = {
     "headache": "صداع",
     "my_name": "اسمي",
     "no": "لا",
-    "ok": "اه",
+    "ok": "نعم",
     "pain": "ألم",
     "salam": "السلام عليكم",
     "thank_you": "شكراً",
@@ -89,6 +111,65 @@ WORD_TO_ARABIC = {
 
 ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
 WINDOW_NAME = "Wesal AI | Live Sign Language"
+
+# المفاتيح ووظائفها كما تُعرض على الشاشة (بلغة واضحة)
+CONTROL_LEGEND = (
+    ("SPACE", "Space between words"),
+    ("R", "Speak the sentence"),
+    ("C", "Clear and start again"),
+    ("M", "Letters / words mode"),
+    ("BACKSPACE", "Delete last letter"),
+    ("T", "Auto-speak on / off"),
+    ("S", "Microphone on / off"),
+    ("F", "Fullscreen on / off"),
+    ("Q", "Quit"),
+)
+
+# مسار المشروع والخط العربي المرفق معه (لا يعتمد على خطوط الويندوز)
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+FONT_DIR = os.path.join(PROJECT_ROOT, "assets", "fonts")
+ARABIC_FONT_FILES = ("IBMPlexSansArabic-Regular.ttf", "IBMPlexSansArabic-Bold.ttf")
+
+# ألوان الواجهة (BGR) — هادئة، وكل النصوص على لوحات غامقة لتظل مقروءة فوق أي خلفية
+COLOR_PANEL = (34, 28, 24)
+COLOR_TEXT = (242, 242, 238)
+COLOR_TEXT_DIM = (170, 170, 166)
+COLOR_ACCENT = (41, 107, 232)
+COLOR_OK = (120, 205, 130)
+COLOR_WARN = (60, 180, 235)
+COLOR_BAD = (96, 96, 220)
+COLOR_HINT = (120, 118, 114)
+COLOR_CHIP = (52, 46, 42)
+# بطاقة الكلام المسموع: خلفية أفتح قليلًا من اللوحة ولون مميز لها
+COLOR_CARD = (44, 38, 34)
+COLOR_SPEECH = (150, 176, 90)
+
+# نسبة عرض لوحة الواجهة عندما لا تكون أبعاد صورة الكاميرا معروفة بعد
+PANEL_WIDTH_RATIO = 0.34
+# أقل عرض مسموح للوحة من عرض النافذة: تحته تصبح الجملة والدليل مضغوطين
+MIN_PANEL_WIDTH_RATIO = 0.25
+# أقصى نسبة من عرض صورة الكاميرا يمكن قصّها لتغطية المنطقة بلا فراغ ميت
+MAX_CAMERA_CROP_RATIO = 0.08
+
+# حدود مقياس الواجهة: العناصر تبقى بحجم مقروء على أي شاشة
+# بدل أن تتضخم كلما زادت دقة الشاشة
+MIN_UI_SCALE = 0.62
+MAX_UI_SCALE = 1.35
+
+# توقف قصير بعد آخر إشارة يعني أن الجملة اكتملت، فتُنطق كاملة
+
+STAGE_START = "start"
+STAGE_LIVE = "live"
+
+# ملصق قناة الكلام المسموع، وقناة لغة الإشارة، وعدد أسطر النص المسموع الظاهرة
+SPEECH_LABEL = "SPOKEN"
+SIGN_LABEL = "SIGN LANGUAGE"
+SPEECH_MAX_LINES = 3
+STATUS_COLORS = {
+    "HAND DETECTED": COLOR_OK,
+    "UNCERTAIN": COLOR_WARN,
+    "NO HAND": COLOR_BAD,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -220,8 +301,17 @@ def _extract_model_estimator(artifact):
     return artifact
 
 
-def _build_word_frame_features(raw_features: np.ndarray | list[float] | None) -> np.ndarray | None:
-    """يبني متجه فريم الكلمات بطول 65 ميزة من مخرجات HandExtractor بأمان."""
+def _build_word_frame_features(
+    raw_features: np.ndarray | list[float] | None,
+    wrist_xy: np.ndarray | list[float] | tuple[float, float] | None = None,
+) -> np.ndarray | None:
+    """يبني متجه فريم الكلمات (65) بنفس ترتيب الميزات اللي اتدرب عليه الموديل.
+
+    آخر قيمتين لازم يكونوا إحداثيات الرسغ في الصورة (``extract_word_frame``).
+    أول قيمتين في متجه الشكل دايمًا (0, 0) لأن التطبيع بيوسّط اليد حول الرسغ،
+    فاستخدامهم مكان إحداثيات الرسغ بيدّي الموديل قيمتين ثابتتين مكان أهم
+    إشارة عن مكان اليد. لو الإحداثيات مش متاحة بنرجّع ``None`` بدل ما نخترع.
+    """
     if raw_features is None:
         return None
     arr = np.asarray(raw_features, dtype=np.float32).reshape(-1)
@@ -229,47 +319,78 @@ def _build_word_frame_features(raw_features: np.ndarray | list[float] | None) ->
         return None
     if arr.size == WORD_FEATURE_DIM:
         return arr
-    if arr.size == 63:
-        # 63 landmark values + wrist (x, y) + 0 motion placeholder until sequence diff
-        return np.concatenate([arr, arr[:2]], dtype=np.float32)
     if arr.size > WORD_FEATURE_DIM:
         return arr[:WORD_FEATURE_DIM]
-    padded = np.zeros(WORD_FEATURE_DIM, dtype=np.float32)
-    padded[: arr.size] = arr
-    return padded
+    if arr.size == WORD_FEATURE_DIM - 2 and wrist_xy is not None:
+        wrist = np.asarray(wrist_xy, dtype=np.float32).reshape(-1)
+        if wrist.size != 2 or not np.all(np.isfinite(wrist)):
+            return None
+        return np.concatenate([arr, np.clip(wrist, 0.0, 1.0)]).astype(np.float32)
+    return None
 
 
 class WordWindowTracker:
-    """يجمع نافذة منزلقة (30x65) ويطلق التنبؤ عند اكتمال النافذة وتوفر الحركة."""
+    """يجمع نافذة بحجم إشارة كاملة، ينضّفها ويعيد توزيعها على 30 إطار.
+
+    الموديل اتدرب على 30 إطار لكل إشارة بعد قصّ الصمت وإعادة التوزيع
+    (``sequence_preprocessor.process_sequence``). تلاتين إطار خام من الكاميرا
+    حوالي ثانية واحدة، أي تلت الإشارة تقريبًا، فالتنبؤ كان بيحصل على جزء من
+    الحركة بس. هنا بنجمع حوالي ``WORD_WINDOW_SECONDS`` من الفريمات الخام،
+    وبنعتبر إن الإشارة خلصت لما الحركة تهدى شوية، وبعد كده بنمرّر النافذة
+    على نفس معالجة التدريب قبل التنبؤ.
+    """
 
     def __init__(
         self,
         seq_len: int = WORD_SEQ_LEN,
         feature_dim: int = WORD_FEATURE_DIM,
-        stride: int = WORD_SLIDING_STRIDE,
+        cooldown_frames: int = WORD_COOLDOWN_FRAMES,
         motion_threshold: float = WORD_MOTION_THRESHOLD,
+        window_frames: int = WORD_WINDOW_FRAMES,
+        min_frames: int = WORD_MIN_FRAMES,
+        pause_frames: int = WORD_PAUSE_FRAMES,
     ):
         self.seq_len = seq_len
         self.feature_dim = feature_dim
-        self.stride = max(1, stride)
+        self.cooldown_frames = max(0, cooldown_frames)
         self.motion_threshold = motion_threshold
-        self._buffer: deque[np.ndarray] = deque(maxlen=seq_len)
-        self._frames_since_infer: int = 0
+        self.min_frames = max(2, min_frames)
+        self.pause_frames = max(1, pause_frames)
+        self._window_frames = max(self.min_frames, window_frames)
+        self._buffer: deque[np.ndarray] = deque(maxlen=self._window_frames)
+        self._previous: np.ndarray | None = None
+        self._static_run = 0
+        self._cooldown = 0
         self.last_word_label: str = ""
         self.last_word_arabic: str = ""
         self.last_confidence: float = 0.0
         self.status_note: str = "COLLECTING"
 
+    @property
+    def window_frames(self) -> int:
+        """عدد الفريمات الخام اللي بتكوّن الإشارة الواحدة."""
+        return self._window_frames
+
+    def set_fps(self, fps: float) -> None:
+        """يظبّط حجم النافذة على مدة الإشارة بمعدل إطارات الكاميرا الحقيقي."""
+        if not np.isfinite(fps) or fps <= 1.0:
+            return
+        wanted = int(round(fps * WORD_WINDOW_SECONDS))
+        wanted = max(self.min_frames * 2, min(wanted, 300))
+        if wanted == self._window_frames:
+            return
+        self._window_frames = wanted
+        self._buffer = deque(self._buffer, maxlen=wanted)
+
     def reset(self) -> None:
         self._buffer.clear()
-        self._frames_since_infer = 0
+        self._previous = None
+        self._static_run = 0
+        self._cooldown = 0
         self.status_note = "COLLECTING"
 
-    def _has_sufficient_motion(self, seq: np.ndarray) -> bool:
-        if seq.shape[0] < 2:
-            return False
-        diffs = np.linalg.norm(np.diff(seq, axis=0), axis=1)
-        return float(np.mean(diffs)) >= self.motion_threshold
+    def _last_result(self) -> tuple[str, str, float, bool]:
+        return self.last_word_label, self.last_word_arabic, self.last_confidence, False
 
     def push_and_maybe_predict(
         self,
@@ -280,31 +401,58 @@ class WordWindowTracker:
         يضيف فريم (65,) ويعيد (label, arabic_word, confidence, triggered_now).
         """
         if frame_features is None:
+            self._previous = None
+            self._static_run = 0
             self.status_note = "NO HAND"
-            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+            return self._last_result()
 
-        self._buffer.append(np.asarray(frame_features, dtype=np.float32).reshape(self.feature_dim))
-        self._frames_since_infer += 1
+        vector = np.asarray(frame_features, dtype=np.float32).reshape(self.feature_dim)
 
-        if len(self._buffer) < self.seq_len:
-            self.status_note = f"BUFFERING {len(self._buffer)}/{self.seq_len}"
-            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+        step_motion = 0.0
+        if self._previous is not None:
+            step_motion = float(np.mean(np.abs(vector - self._previous)))
+        self._previous = vector
 
-        seq = np.stack(self._buffer, axis=0).astype(np.float32)  # (30, 65)
-        if not self._has_sufficient_motion(seq):
-            self.status_note = "LOW MOTION"
-            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+        if self._cooldown > 0:
+            self._cooldown -= 1
+            self.status_note = "COOLDOWN"
+            return self._last_result()
 
-        if self._frames_since_infer < self.stride and self.last_word_label:
-            self.status_note = "READY"
-            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+        self._buffer.append(vector)
+        self._static_run = (
+            self._static_run + 1 if step_motion <= self.motion_threshold else 0
+        )
+
+        if len(self._buffer) < self.min_frames:
+            self.status_note = f"BUFFERING {len(self._buffer)}/{self._window_frames}"
+            return self._last_result()
+
+        window_full = len(self._buffer) >= self._window_frames
+        if not (window_full or self._static_run >= self.pause_frames):
+            self.status_note = f"WATCHING {len(self._buffer)}/{self._window_frames}"
+            return self._last_result()
+
+        raw_sequence = np.stack(self._buffer, axis=0).astype(np.float32)
+        self._buffer.clear()
+        self._previous = None
+        self._static_run = 0
+        self._cooldown = self.cooldown_frames
 
         if estimator is None:
             self.status_note = "MODEL MISSING"
-            return self.last_word_label, self.last_word_arabic, self.last_confidence, False
+            return self._last_result()
 
-        self._frames_since_infer = 0
-        batch = seq[np.newaxis, :, :]  # (1, 30, 65)
+        try:
+            sequence = process_sequence(
+                raw_sequence,
+                target_length=self.seq_len,
+                motion_threshold=self.motion_threshold,
+            )
+        except ValueError:
+            self.status_note = "LOW MOTION"
+            return self._last_result()
+
+        batch = sequence[np.newaxis, :, :]  # (1, 30, 65)
 
         confidence = 1.0
         if hasattr(estimator, "predict_proba"):
@@ -312,7 +460,11 @@ class WordWindowTracker:
             idx = int(np.argmax(probs[0]))
             confidence = float(probs[0, idx])
             classes = getattr(estimator, "classes_", None)
-            label = str(classes[idx]) if classes is not None else str(estimator.predict(batch)[0])
+            label = (
+                str(classes[idx])
+                if classes is not None
+                else str(estimator.predict(batch)[0])
+            )
         else:
             label = str(estimator.predict(batch)[0])
 
@@ -400,6 +552,9 @@ def _make_stt_callback(state: AppState):
 # واجهة OpenCV
 # ---------------------------------------------------------------------------
 
+_FONT_FALLBACK_WARNED = False
+
+
 def _fit_overlay_text(
     text: str,
     max_width: int,
@@ -444,20 +599,168 @@ def _fit_overlay_text(
     return prefix + fitted
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _load_arabic_font(font_size: int):
-    """تحميل الخط العربي مرة واحدة وتخزينه في الذاكرة لتجنب بطء الـ FPS."""
-    for font_path in (
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-    ):
+    """تحميل الخط العربي المرفق بالمشروع مرة واحدة وتخزينه في الذاكرة.
+
+    المسار يُحسب من جذر المشروع لا من مجلد التشغيل، فالتطبيق يعمل من أي مكان.
+    لو الملف غير موجود نرجع للخط الافتراضي ونطبع تحذيرًا مرة واحدة.
+    """
+    global _FONT_FALLBACK_WARNED
+
+    for file_name in ARABIC_FONT_FILES:
+        font_path = os.path.join(FONT_DIR, file_name)
         if os.path.isfile(font_path):
             try:
                 return ImageFont.truetype(font_path, font_size)
             except OSError:
                 continue
+
+    if not _FONT_FALLBACK_WARNED:
+        print(
+            f"[Warning] لم يتم العثور على الخط العربي في {FONT_DIR} "
+            "— سيتم استخدام الخط الافتراضي (قد لا يظهر التشكيل العربي صحيحًا)."
+        )
+        _FONT_FALLBACK_WARNED = True
     return ImageFont.load_default()
+
+
+@lru_cache(maxsize=64)
+def _arabic_text_mask(text: str, font_size: int):
+    """قصاصة شفافة (mask) للنص العربي، مقصوصة على حدود الحبر الحقيقية.
+
+    مع libraqm نرسم النص المنطقي كما هو وPillow يتولى التشكيل وترتيب الاتجاهين.
+    بدونه نشكّل الحروف يدويًا ثم نرتّبها بـ get_display قبل الرسم.
+    """
+    font = _load_arabic_font(font_size)
+    canvas_width = min(4096, max(64, font_size * (len(text) + 4)))
+    canvas_height = max(32, font_size * 3)
+    probe = Image.new("L", (canvas_width, canvas_height), 0)
+    draw = ImageDraw.Draw(probe)
+    if _RAQM_AVAILABLE:
+        draw.text(
+            (font_size, font_size),
+            text,
+            font=font,
+            fill=255,
+            direction="rtl",
+            language="ar",
+        )
+    else:
+        draw.text(
+            (font_size, font_size),
+            get_display(arabic_reshaper.reshape(text)),
+            font=font,
+            fill=255,
+        )
+    ink_box = probe.getbbox()
+    if ink_box is None:
+        return None
+    return probe.crop(ink_box)
+
+
+@lru_cache(maxsize=64)
+def _fit_arabic_font_size(
+    text: str, box_width: int, box_height: int, height_factor: float
+) -> int:
+    """أكبر حجم خط يجعل النص يدخل بالكامل داخل الصندوق."""
+    font_size = max(12, round(box_height * height_factor))
+    while font_size > 12:
+        mask = _arabic_text_mask(text, font_size)
+        if (
+            mask is not None
+            and mask.width <= box_width - 16
+            and mask.height <= box_height - 8
+        ):
+            return font_size
+        font_size -= 2
+    return 12
+
+
+@lru_cache(maxsize=32)
+def _layout_arabic_lines(
+    text: str, box_width: int, box_height: int, max_lines: int
+) -> tuple:
+    """يقسّم النص على سطر أو سطرين بأكبر حجم خط يدخل في الصندوق.
+
+    يُجرّب كل عدد أسطر مسموح ويأخذ أكبر حجم بينها،
+    لأن السطرين بحجم أكبر يُقرأان من بعيد أفضل من سطر واحد صغير.
+    """
+    words = text.split()
+    if not words or box_width <= 16 or box_height <= 16:
+        return 12, ()
+
+    max_width = box_width - 16
+
+    def fits(line: str, font_size: int, max_height: int) -> bool:
+        mask = _arabic_text_mask(line, font_size)
+        if mask is None:
+            return False
+        return mask.width <= max_width and mask.height <= max_height
+
+    def wrap(font_size: int, max_height: int) -> list:
+        lines = []
+        current = []
+        for word in words:
+            candidate = " ".join(current + [word])
+            if current and not fits(candidate, font_size, max_height):
+                lines.append(" ".join(current))
+                current = [word]
+            else:
+                current.append(word)
+        if current:
+            lines.append(" ".join(current))
+        return lines
+
+    best_size, best_lines = 0, ()
+    for line_count in range(1, max_lines + 1):
+        line_height = box_height / line_count
+        for font_size in range(max(12, round(line_height * 0.9)), 11, -2):
+            lines = wrap(font_size, line_height)
+            if len(lines) <= line_count and all(
+                fits(line, font_size, line_height) for line in lines
+            ):
+                if font_size > best_size:
+                    best_size, best_lines = font_size, tuple(lines)
+                break
+
+    if best_size:
+        return best_size, best_lines
+    return 12, (" ".join(words),)
+
+
+def _draw_arabic_paragraph(
+    frame,
+    text: str,
+    box_left: int,
+    box_top: int,
+    box_right: int,
+    box_bottom: int,
+    max_lines: int = 2,
+) -> bool:
+    """يرسم جملة عربية كاملة على سطر أو سطرين، متمركزة، بأكبر حجم ممكن."""
+    box_width = max(1, box_right - box_left)
+    box_height = max(1, box_bottom - box_top)
+    font_size, lines = _layout_arabic_lines(text, box_width, box_height, max_lines)
+    if not lines:
+        return False
+
+    line_height = box_height // max(1, len(lines))
+    drew = False
+    for index, line in enumerate(lines):
+        top = box_top + index * line_height
+        drew = _draw_arabic_text(
+            frame,
+            line,
+            box_left,
+            top,
+            box_right,
+            top + line_height,
+            align="center",
+            height_factor=0.95,
+            font_size=font_size,
+        ) or drew
+    return drew
 
 
 def _draw_arabic_text(
@@ -467,238 +770,774 @@ def _draw_arabic_text(
     box_top: int,
     box_right: int,
     box_bottom: int,
+    align: str = "right",
+    height_factor: float = 0.62,
+    font_size: int | None = None,
 ) -> bool:
-    """يرسم النص العربي على منطقة الصندوق فقط (ROI) بأداء عالٍ."""
+    """يرسم النص العربي المُشكَّل داخل منطقة محددة (ROI) بأداء عالٍ.
+
+    ``align="right"`` لسطر النص المتكوّن، و``align="center"`` للحرف/الكلمة الكبيرة.
+    """
     if not _ARABIC_RENDERING_AVAILABLE or not text:
         return False
 
-    h, w = frame.shape[:2]
+    height, width = frame.shape[:2]
     x1, y1 = max(0, box_left), max(0, box_top)
-    x2, y2 = min(w, box_right), min(h, box_bottom)
+    x2, y2 = min(width, box_right), min(height, box_bottom)
     box_width = x2 - x1
     box_height = y2 - y1
     if box_width <= 1 or box_height <= 1:
         return False
 
-    roi = frame[y1:y2, x1:x2]
-    image = Image.fromarray(cv2.cvtColor(roi, cv2.COLOR_BGR2RGB))
-    draw = ImageDraw.Draw(image)
+    if font_size is None:
+        font_size = _fit_arabic_font_size(
+            text, box_width, box_height, height_factor
+        )
+    mask = _arabic_text_mask(text, font_size)
+    if mask is None:
+        return False
 
-    display_text = get_display(arabic_reshaper.reshape(text))
-    font_size = max(18, round(box_height * 0.62))
-    font = _load_arabic_font(font_size)
+    text_width, text_height = mask.size
+    if align == "center":
+        text_x = max(4, (box_width - text_width) // 2)
+    elif align == "left":
+        text_x = 4
+    else:
+        text_x = max(4, box_width - text_width - 8)
+    text_y = max(0, (box_height - text_height) // 2)
 
-    while font_size > 12:
-        bbox = draw.textbbox((0, 0), display_text, font=font)
-        if (bbox[2] - bbox[0]) <= box_width - 12:
-            break
-        font_size -= 2
-        font = _load_arabic_font(font_size)
-
-    bbox = draw.textbbox((0, 0), display_text, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-    tx = max(4, box_width - text_w - 8)
-    ty = max(0, (box_height - text_h) // 2 - bbox[1])
-    draw.text((tx, ty), display_text, font=font, fill=(245, 248, 250))
-
-    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR)
+    region = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
+    region.paste((245, 248, 250), (text_x, text_y), mask)
+    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(region), cv2.COLOR_RGB2BGR)
     return True
+
+
+def _ui_scale(width: int, height: int) -> float:
+    """مقياس واحد لكل عناصر الواجهة، يتكيّف مع مقاس الشاشة داخل حدود مقروءة.
+
+    الأساس 1280x720 (مقياس 1.0). الشاشات الأكبر تكبّر النص حتى ``MAX_UI_SCALE``
+    فقط، فالمساحة الزائدة تذهب إلى الجملة وصورة الكاميرا بدل أن تصبح كل
+    الكلمات عملاقة، والشاشات الأصغر تصغّر حتى ``MIN_UI_SCALE``.
+    """
+    if width <= 0 or height <= 0:
+        return 1.0
+    raw = min(width / 1280.0, height / 720.0)
+    return max(MIN_UI_SCALE, min(MAX_UI_SCALE, raw))
+
+
+def _panel_bounds(
+    width: int, height: int = 0, frame_aspect: float = 0.0
+) -> tuple[int, int]:
+    """حدود لوحة الواجهة على يمين الإطار: (البداية، النهاية).
+
+    منطقة الكاميرا تأخذ أكبر مساحة ممكنة دون فراغ ميت: عرضها يُحسب من أبعاد
+    صورة الكاميرا الحقيقية (``frame_aspect`` = العرض/الطول) بدل نسبة ثابتة،
+    فتملأ الصورة ارتفاع النافذة كله بلا أشرطة سوداء فوقها أو تحتها. ولو كان
+    ذلك سيضغط اللوحة تحت حدها الأدنى، تُثبَّت اللوحة عنده.
+    """
+    if height > 0 and frame_aspect > 0:
+        ideal_camera = round(height * frame_aspect)
+        min_panel = max(1, round(width * MIN_PANEL_WIDTH_RATIO))
+        camera_width = min(ideal_camera, width - min_panel)
+    else:
+        camera_width = round(width * (1.0 - PANEL_WIDTH_RATIO))
+    camera_width = max(1, min(width - 1, camera_width))
+    return camera_width, width
+
+
+def _draw_start_screen(frame) -> None:
+    """شاشة البداية: الاسم، سطر واحد يشرح الخدمة، وإجراء واحد واضح."""
+    height, width = frame.shape[:2]
+    if height < 2 or width < 2:
+        return
+
+    frame[:] = COLOR_PANEL
+    scale = _ui_scale(width, height)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    centre_x = width // 2
+
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    def centred_text(text: str, y: int, size: float, color, weight: int) -> None:
+        text_w = cv2.getTextSize(text, font, size, weight)[0][0]
+        cv2.putText(
+            frame,
+            text,
+            (max(0, centre_x - text_w // 2), max(1, min(height - 1, y))),
+            font,
+            size,
+            color,
+            weight,
+            cv2.LINE_AA,
+        )
+
+    centred_text("WESAL AI", round(height * 0.30), 1.7 * scale, COLOR_ACCENT, max(2, px(4)))
+    rule_half = px(90)
+    cv2.rectangle(
+        frame,
+        (centre_x - rule_half, round(height * 0.30) + px(16)),
+        (centre_x + rule_half, round(height * 0.30) + px(20)),
+        COLOR_ACCENT,
+        -1,
+    )
+    centred_text(
+        "Sign language, written and spoken for the person in front of you.",
+        round(height * 0.42),
+        0.66 * scale,
+        COLOR_TEXT,
+        max(1, px(2)),
+    )
+    centred_text(
+        "Start the camera when you are ready. Nothing is recorded.",
+        round(height * 0.48),
+        0.52 * scale,
+        COLOR_HINT,
+        max(1, px(1)),
+    )
+
+    button_text = "Press SPACE to start"
+    button_size = 0.78 * scale
+    button_weight = max(1, px(2))
+    button_w = cv2.getTextSize(button_text, font, button_size, button_weight)[0][0]
+    button_pad_x = px(34)
+    button_pad_y = px(22)
+    button_center_y = round(height * 0.64)
+    cv2.rectangle(
+        frame,
+        (centre_x - button_w // 2 - button_pad_x, button_center_y - button_pad_y),
+        (centre_x + button_w // 2 + button_pad_x, button_center_y + px(10)),
+        COLOR_ACCENT,
+        -1,
+    )
+    centred_text(button_text, button_center_y, button_size, COLOR_TEXT, button_weight)
+
+    centred_text(
+        "F fullscreen    Q quit",
+        round(height * 0.86),
+        0.44 * scale,
+        COLOR_HINT,
+        max(1, px(1)),
+    )
+
+
+def _draw_legend(
+    frame,
+    left: int,
+    right: int,
+    top: int,
+    bottom: int,
+    scale: float,
+    active: tuple = (),
+    primary: tuple = (),
+) -> None:
+    """دليل المفاتيح: كل مفتاح داخل شريحة صغيرة ووصفه بجانبه.
+
+    ``active`` هي المفاتيح المتاحة الآن (نص أوضح)، و``primary`` هي الإجراء
+    الأساسي وحده الذي يأخذ لون التمييز.
+    """
+    rows = len(CONTROL_LEGEND)
+    line_height = max(10, (bottom - top) // max(1, rows))
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    chip_pad = max(3, round(line_height * 0.16))
+    gap = max(6, round(line_height * 0.5))
+
+    # حجم الخط يتبع مقياس الواجهة، وينزل تدريجيًا حتى يدخل أطول وصف بجانب
+    # مفتاحه، فيظل الدليل كاملًا ومرئيًا على أي عرض شاشة.
+    available = max(40, right - left)
+    size = max(0.26, min(0.46 * scale, line_height / 74.0))
+    while True:
+        weight = max(1, round(size * 2.4))
+        key_width = max(
+            cv2.getTextSize(key, font, size, weight)[0][0]
+            for key, _ in CONTROL_LEGEND
+        )
+        widest = max(
+            cv2.getTextSize(action, font, size, weight)[0][0]
+            for _, action in CONTROL_LEGEND
+        )
+        if size <= 0.26 or key_width + chip_pad * 2 + gap + widest <= available:
+            break
+        size = round(size - 0.02, 2)
+
+    weight = max(1, round(size * 2.4))
+    chip_width = key_width + chip_pad * 2
+    description_x = left + chip_width + gap
+
+    for index, (key, action) in enumerate(CONTROL_LEGEND):
+        row_top = top + index * line_height
+        baseline = row_top + line_height - max(2, round(line_height * 0.22))
+        text_h = cv2.getTextSize(key, font, size, weight)[0][1]
+        is_active = key in active or key in primary
+        cv2.rectangle(
+            frame,
+            (left, baseline - text_h - chip_pad),
+            (left + chip_width, baseline + chip_pad),
+            COLOR_ACCENT if key in primary else COLOR_CHIP,
+            -1,
+        )
+        cv2.putText(
+            frame,
+            key,
+            (left + chip_pad, baseline),
+            font,
+            size,
+            COLOR_TEXT,
+            weight,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame,
+            action,
+            (min(description_x, max(left, right - 4)), baseline),
+            font,
+            size,
+            COLOR_TEXT if is_active else COLOR_HINT,
+            weight,
+            cv2.LINE_AA,
+        )
+
+
+def _panel_bands(height: int, scale: float, panel_width: int, sentence_top: int) -> dict:
+    """توزيع المساحة الرأسية في اللوحة: الجملة، آخر إشارة، الكلام المسموع، الدليل.
+
+    كل الحدود محسوبة من اللي قبلها، فالترتيب والمسافات واحدة على أي شاشة،
+    وصندوق الجملة يبقى الأكبر فيبقى النص الأكبر على الشاشة.
+    """
+
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    sentence_bottom = min(
+        round(height * 0.38), sentence_top + round(panel_width * 0.70)
+    )
+    sentence_bottom = max(sentence_bottom, sentence_top + px(40))
+    sign_y = sentence_bottom + px(30)
+    speech_top = sign_y + px(26)
+    speech_bottom = max(speech_top + px(64), round(height * 0.60))
+    legend_top = max(speech_bottom + px(24), round(height * 0.62))
+    return {
+        "sentence": (sentence_top, sentence_bottom),
+        "sign_y": sign_y,
+        "speech": (speech_top, speech_bottom),
+        "legend": (legend_top, height - px(20)),
+    }
+
+
+@lru_cache(maxsize=64)
+def _wrap_arabic_lines(
+    text: str, box_width: int, font_size: int, max_lines: int
+) -> tuple:
+    """يقسّم النص العربي على أسطر بمقاس خط ثابت ويحتفظ بآخر الأسطر فقط.
+
+    في الكلام الحي أهم جزء هو آخر ما قيل، فلو طال النص يخرج الأقدم من أعلى
+    ويبقى صندوق البطاقة ثابتًا فلا تتحرك الواجهة مع كل كلمة جديدة.
+    """
+    words = text.split()
+    if not words:
+        return ()
+
+    lines = []
+    current = []
+    for word in words:
+        candidate = " ".join(current + [word])
+        mask = _arabic_text_mask(candidate, font_size)
+        if current and (mask is None or mask.width > box_width):
+            lines.append(" ".join(current))
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        lines.append(" ".join(current))
+    return tuple(lines[-max_lines:])
+
+
+def _draw_speech_card(
+    frame,
+    text: str,
+    left: int,
+    right: int,
+    top: int,
+    bottom: int,
+    scale: float,
+) -> None:
+    """بطاقة الكلام المسموع، مميزة بنيتها لا لونها فقط.
+
+    خلفية أفتح من اللوحة، شريط جانبي على جهة بداية القراءة العربية، ملصق
+    SPOKEN بنقطة ملوّنة، والنص محاذى لليمين ومقسّم على أسطر بمقاس ثابت.
+
+    مقاس الخط يُحسب من ارتفاع المنطقة الكامل، فمقاس النص ما يتغيرش لو طال
+    الكلام؛ البطاقة نفسها تطول لتحت بس، والمساحة المحجوزة في اللوحة ثابتة
+    فالواجهة ما بتتحركش مع كل كلمة.
+    """
+    height, width = frame.shape[:2]
+    x1, y1 = max(0, left), max(0, top)
+    x2, y2 = min(width, right), min(height, bottom)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return
+
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    label_size = 0.36 * scale
+    label_weight = max(1, px(1))
+    label_y = y1 + px(16)
+    text_left = x1 + px(10)
+    text_right = x2 - px(12)
+    text_top = label_y + px(8)
+    text_bottom = y2 - px(8)
+    if text_bottom - text_top < 12 or text_right - text_left < 12:
+        return
+
+    line_height = max(12, (text_bottom - text_top) // SPEECH_MAX_LINES)
+    font_size = max(12, round(line_height * 0.82))
+    lines = (
+        _wrap_arabic_lines(
+            text.strip(), text_right - text_left, font_size, SPEECH_MAX_LINES
+        )
+        if text.strip()
+        else ()
+    )
+
+    # البطاقة على قدر الكلام المكتوب حاليًا، في حدود المساحة المحجوزة
+    used_lines = max(1, len(lines))
+    card_bottom = min(y2, text_top + used_lines * line_height + px(8))
+    cv2.rectangle(frame, (x1, y1), (x2, card_bottom), COLOR_CARD, -1)
+    cv2.rectangle(frame, (x2 - px(3), y1), (x2, card_bottom), COLOR_SPEECH, -1)
+
+    cv2.putText(
+        frame,
+        SPEECH_LABEL,
+        (x1 + px(10), label_y),
+        font,
+        label_size,
+        COLOR_SPEECH,
+        label_weight,
+        cv2.LINE_AA,
+    )
+    label_width = cv2.getTextSize(SPEECH_LABEL, font, label_size, label_weight)[0][0]
+    cv2.circle(
+        frame,
+        (x1 + px(10) + label_width + px(7), label_y - px(4)),
+        max(2, px(3)),
+        COLOR_SPEECH,
+        -1,
+    )
+
+    if not lines:
+        placeholder = "--"
+        placeholder_width = cv2.getTextSize(
+            placeholder, font, 0.5 * scale, max(1, px(1))
+        )[0][0]
+        cv2.putText(
+            frame,
+            placeholder,
+            (max(x1 + px(12), text_right - placeholder_width), text_top + line_height - px(4)),
+            font,
+            0.5 * scale,
+            COLOR_HINT,
+            max(1, px(1)),
+            cv2.LINE_AA,
+        )
+        return
+
+    drew = False
+    for index, line in enumerate(lines):
+        line_top = text_top + index * line_height
+        drew = _draw_arabic_text(
+            frame,
+            line,
+            text_left,
+            line_top,
+            text_right,
+            line_top + line_height,
+            align="right",
+            font_size=font_size,
+        ) or drew
+    if not drew:
+        cv2.putText(
+            frame,
+            _fit_overlay_text(" ".join(lines), text_right - text_left, 0.5 * scale, 1),
+            (x1 + px(12), text_top + line_height - px(4)),
+            font,
+            0.5 * scale,
+            COLOR_TEXT,
+            max(1, px(1)),
+            cv2.LINE_AA,
+        )
 
 
 def _draw_realtime_overlay(
     frame,
     hand_status: str,
     prediction: str,
-    confidence: float,
     text_sequence: str,
     arabic_text: str,
-    tts_active: bool,
-    stt_active: bool,
-    has_stt_text: bool,
-    stt_has_error: bool,
-    confidence_threshold: float = 0.65,
     mode: str = "letters",
+    speaking: bool = False,
+    frame_aspect: float = 0.0,
+    speech_text: str = "",
 ) -> None:
-    """Draw readable, resolution-aware status panels using OpenCV-safe text."""
-    h, w = frame.shape[:2]
-    scale = max(0.55, min(1.0, w / 960.0, h / 540.0))
-    font_scale = max(0.42, 0.64 * scale)
-    thickness = max(1, round(scale * 2))
-    margin = max(8, round(14 * scale))
-    top_height = min(h, round(122 * scale))
-    bottom_height = min(max(0, h - top_height), round(136 * scale))
-    for y1, y2 in ((0, top_height), (h - bottom_height, h)):
-        if y2 > y1:
-            panel = frame[y1:y2, :]
-            overlay = panel.copy()
-            cv2.rectangle(
-                overlay, (0, 0), (w - 1, y2 - y1 - 1), (34, 20, 13), -1
-            )
-            cv2.addWeighted(overlay, 0.84, panel, 0.16, 0, panel)
+    """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
+    الترتيب: العلامة وحالة اليد، الوضع، جملة لغة الإشارة (العنصر الأكبر لأن
+    الشخص المقابل هو من يقرأها)، آخر إشارة كتغذية راجعة للناطق، كلام الشخص
+    السامع، ثم دليل المفاتيح. القناتان ملصقتان (SIGN LANGUAGE / SPOKEN) فتعرف
+    من يتكلم من نظرة واحدة.
+    """
+    height, width = frame.shape[:2]
+    if height < 2 or width < 2:
+        return
+
+    panel_left, panel_right = _panel_bounds(width, height, frame_aspect)
+    panel_width = panel_right - panel_left
+    if panel_width <= 4:
+        return
+
+    frame[:, panel_left:panel_right] = COLOR_PANEL
+
+    scale = _ui_scale(width, height)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    content_x = margin + round(12 * scale)
+    pad = max(6, round(20 * scale))
 
-    def put_line(
-        text: str,
-        y: int,
-        color: tuple,
-        from_end: bool = False,
-        x: int | None = None,
-    ):
-        x = content_x if x is None else x
-        max_width = max(1, w - x - margin)
-        visible_text = _fit_overlay_text(
-            text, max_width, font_scale, thickness, from_end=from_end
-        )
+    def px(value: float) -> int:
+        return max(1, round(value * scale))
+
+    def text_width(text: str, size: float, weight: int) -> int:
+        return cv2.getTextSize(text, font, size, weight)[0][0]
+
+    def put_text(text: str, x: int, y: int, size: float, color, weight: int) -> None:
         cv2.putText(
-            frame, visible_text, (x, max(1, min(h - 1, y))),
-            font, font_scale, color, thickness, cv2.LINE_AA,
+            frame,
+            text,
+            (max(panel_left + 2, x), max(1, min(height - 1, y))),
+            font,
+            size,
+            color,
+            weight,
+            cv2.LINE_AA,
         )
 
-    accent_x = margin
-    cv2.line(
-        frame,
-        (accent_x, round(12 * scale)),
-        (accent_x, min(top_height - 2, round(108 * scale))),
-        (230, 202, 48),
-        max(3, round(5 * scale)),
-    )
-    title_y = round(25 * scale)
-    mode_label = "WORDS" if mode == "words" else "LETTERS"
-    put_line(f"WESAL AI [{mode_label}]", title_y, (245, 248, 250))
-    live_width = cv2.getTextSize("LIVE", font, font_scale, thickness)[0][0]
-    live_x = max(content_x, w - margin - live_width)
-    cv2.circle(
-        frame,
-        (max(content_x, live_x - round(10 * scale)), title_y - round(5 * scale)),
-        max(3, round(4 * scale)),
-        (116, 218, 91),
-        -1,
-    )
-    put_line("LIVE", title_y, (116, 218, 91), x=live_x)
-    status_colors = {
-        "HAND DETECTED": (116, 218, 91),
-        "UNCERTAIN": (40, 174, 255),
-        "NO HAND": (95, 95, 242),
-    }
-    status_y = round(51 * scale)
-    hand_color = status_colors.get(hand_status, (235, 240, 245))
-    cv2.circle(
-        frame,
-        (content_x + round(4 * scale), status_y - round(5 * scale)),
-        max(3, round(4 * scale)),
-        hand_color,
-        -1,
-    )
-    put_line(
-        hand_status,
-        status_y,
-        hand_color,
-        x=content_x + round(13 * scale),
-    )
+    content_left = panel_left + pad
+    content_right = panel_right - pad
 
-    confidence = max(0.0, min(1.0, confidence))
-    prediction_line = (
-        f"SIGN: {prediction.upper()} | CONFIDENCE: {confidence:.0%}"
-        if prediction
-        else "SIGN: -- | CONFIDENCE: --"
-    )
-    put_line(prediction_line, round(77 * scale), (235, 240, 245))
-
-    bar_left = content_x
-    bar_right = max(bar_left + 1, w - margin)
-    bar_y = max(1, min(top_height - 1, round(92 * scale)))
-    bar_height = max(2, round(6 * scale))
+    # 1) العلامة وحالة اليد
+    brand_y = pad + px(18)
+    put_text("WESAL AI", content_left, brand_y, 0.58 * scale, COLOR_ACCENT, max(1, px(2)))
     cv2.rectangle(
-        frame, (bar_left, max(0, bar_y - bar_height)), (bar_right, bar_y),
-        (85, 90, 98), -1,
+        frame,
+        (content_left, brand_y + px(7)),
+        (content_left + px(48), brand_y + px(9)),
+        COLOR_ACCENT,
+        -1,
     )
-    fill_right = bar_left + round((bar_right - bar_left) * confidence)
-    if fill_right > bar_left:
-        bar_color = (
-            (70, 220, 110)
-            if confidence >= confidence_threshold
-            else (0, 175, 255)
-        )
-        cv2.rectangle(
-            frame, (bar_left, max(0, bar_y - bar_height)), (fill_right, bar_y),
-            bar_color, -1,
+
+    status = hand_status or "NO HAND"
+    status_color = STATUS_COLORS.get(status, COLOR_TEXT)
+    status_size = 0.42 * scale
+    status_weight = max(1, px(1))
+    status_x = content_right - text_width(status, status_size, status_weight)
+    cv2.circle(
+        frame,
+        (max(content_left, status_x - px(10)), brand_y - px(4)),
+        max(2, px(4)),
+        status_color,
+        -1,
+    )
+    put_text(status, status_x, brand_y, status_size, status_color, status_weight)
+
+    # 2) الوضع + مؤشر النطق
+    mode_label = "WORDS MODE" if mode == "words" else "LETTERS MODE"
+    mode_y = brand_y + px(34)
+    put_text(mode_label, content_left, mode_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
+    if speaking:
+        speaking_text = "SPEAKING"
+        put_text(
+            speaking_text,
+            content_right - text_width(speaking_text, 0.42 * scale, max(1, px(1))),
+            mode_y,
+            0.42 * scale,
+            COLOR_ACCENT,
+            max(1, px(1)),
         )
 
-    bottom_top = h - bottom_height
-    text_box_top = bottom_top + round(4 * scale)
-    text_box_bottom = bottom_top + round(48 * scale)
-    audio_y = min(h - 1, bottom_top + round(72 * scale))
-    command_y = min(h - 1, bottom_top + round(96 * scale))
-
-    if not arabic_text:
-        put_line("TEXT: --", bottom_top + round(30 * scale), (190, 195, 205))
-    elif not _draw_arabic_text(
-        frame, arabic_text, content_x, text_box_top, w - margin, text_box_bottom
-    ):
-        put_line(
-            f"TEXT (FALLBACK): {text_sequence or '--'}",
-            bottom_top + round(30 * scale),
-            (255, 220, 80),
-            from_end=True,
-        )
-
-    if stt_has_error:
-        speaker_state = "STT ERROR"
-        audio_color = (0, 140, 255)
-    elif has_stt_text:
-        speaker_state = "SPEECH TEXT READY"
-        audio_color = (0, 220, 220)
+    # 3) الجملة — العنصر الأكبر، لأن الشخص المقابل هو من يقرأها.
+    # ارتفاعها محكوم كذلك بعرض اللوحة، فلا تتضخم على الشاشات العالية
+    # حتى تبدو الكاميرا بجانبها صورة مصغّرة.
+    put_text(
+        SIGN_LABEL,
+        content_left,
+        mode_y + px(30),
+        0.36 * scale,
+        COLOR_TEXT_DIM,
+        max(1, px(1)),
+    )
+    bands = _panel_bands(height, scale, panel_width, mode_y + px(48))
+    sentence_top, sentence_bottom = bands["sentence"]
+    if arabic_text.strip():
+        if not _draw_arabic_paragraph(
+            frame, arabic_text, content_left, sentence_top, content_right, sentence_bottom
+        ):
+            put_text(
+                f"TEXT (FALLBACK): {text_sequence or '--'}",
+                content_left,
+                sentence_bottom - px(6),
+                0.5 * scale,
+                COLOR_WARN,
+                max(1, px(1)),
+            )
     else:
-        speaker_state = "SPEECH WAITING"
-        audio_color = (180, 180, 180)
+        put_text(
+            "TEXT: --",
+            content_left,
+            sentence_bottom - px(10),
+            0.62 * scale,
+            COLOR_HINT,
+            max(1, px(1)),
+        )
 
-    put_line(
-        f"TTS: {'ON' if tts_active else 'OFF'} | "
-        f"STT: {'ON' if stt_active else 'OFF'} | {speaker_state}",
-        audio_y,
-        audio_color,
+    # 4) آخر إشارة — تغذية راجعة للناطق نفسه
+    sign_y = bands["sign_y"]
+    put_text("SIGN", content_left, sign_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
+    last_sign = (prediction or "--").upper()
+    sign_size = 0.62 * scale
+    sign_weight = max(1, px(2))
+    while sign_size > 0.3 and text_width(last_sign, sign_size, sign_weight) > panel_width - px(110):
+        sign_size -= 0.04
+    put_text(
+        last_sign,
+        content_left + px(72),
+        sign_y,
+        sign_size,
+        COLOR_TEXT,
+        sign_weight,
     )
-    put_line(
-        "Q: QUIT | M: MODE | C: CLEAR | SPACE: WORD | BKSP: DEL",
-        command_y,
-        (190, 195, 205),
+
+    # 5) كلام الشخص السامع — قناة تانية على الشاشة، بتعامل مختلف عن لغة الإشارة
+    speech_top, speech_bottom = bands["speech"]
+    _draw_speech_card(
+        frame, speech_text, content_left, content_right, speech_top, speech_bottom, scale
     )
-    put_line(
-        "T: AUTOTTS | S: MICROPHONE | R: SPEAK SIGN",
-        min(h - 1, command_y + round(22 * scale)),
-        (190, 195, 205),
+
+    # 6) دليل المفاتيح
+    legend_top, legend_bottom = bands["legend"]
+    _draw_legend(
+        frame,
+        content_left,
+        content_right,
+        legend_top,
+        legend_bottom,
+        scale,
+        active=("R", "C") if arabic_text.strip() else ("SPACE",),
+        primary=("R",) if arabic_text.strip() else (),
     )
+
+
+def _compose_display(camera_frame, display_size=None, stage=STAGE_LIVE, **ui) -> np.ndarray:
+    """شاشة البداية كاملة، أو الكاميرا يسارًا ولوحة الخدمة يمينًا في التشغيل."""
+    if display_size:
+        width, height = display_size
+    else:
+        width, height = _window_size()
+        if width <= 0 or height <= 0:
+            height, width = camera_frame.shape[:2]
+
+    if stage == STAGE_START:
+        canvas = np.empty((height, width, 3), dtype=np.uint8)
+        _draw_start_screen(canvas)
+        return canvas
+
+    canvas = np.empty((height, width, 3), dtype=np.uint8)
+    canvas[:] = COLOR_PANEL
+
+    frame_height, frame_width = camera_frame.shape[:2]
+    frame_aspect = frame_width / frame_height if frame_height > 0 else 0.0
+    panel_left, _ = _panel_bounds(width, height, frame_aspect)
+    if panel_left > 0:
+        canvas[:, :panel_left] = _fit_camera_to_pane(
+            camera_frame, panel_left, height
+        )
+
+    _draw_realtime_overlay(canvas, frame_aspect=frame_aspect, **ui)
+    return canvas
+
+
+def _render_overlay_preview(
+    output_path: str,
+    width: int = 1280,
+    height: int = 720,
+    stage: str = STAGE_LIVE,
+    speaking: bool = False,
+    arabic_text: str = "مرحبا",
+    prediction: str = "baa",
+    mode: str = "letters",
+    speech_text: str = "",
+) -> str:
+    """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
+    # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
+    frame = np.zeros((720, 960, 3), dtype=np.uint8)
+    for y in range(720):
+        ratio = y / 719
+        frame[y, :] = (
+            int(36 + 24 * ratio),
+            int(40 + 28 * ratio),
+            int(46 + 30 * ratio),
+        )
+
+    display = _compose_display(
+        frame,
+        display_size=(width, height),
+        stage=stage,
+        hand_status="HAND DETECTED",
+        prediction=prediction,
+        text_sequence="baa alef lam meem",
+        arabic_text=arabic_text,
+        mode=mode,
+        speaking=speaking,
+        speech_text=speech_text,
+    )
+    cv2.imwrite(output_path, display)
+    return output_path
+
+
+def _screen_size() -> tuple[int, int]:
+    """مقاس الشاشة بالبكسل إن أمكن قراءته، وإلا (0, 0)."""
+    try:
+        import tkinter
+
+        root = tkinter.Tk()
+        root.withdraw()
+        size = (root.winfo_screenwidth(), root.winfo_screenheight())
+        root.destroy()
+        return size
+    except Exception:
+        return 0, 0
+
+
+def _default_window_size() -> tuple[int, int]:
+    """مقاس النافذة العادية: الشاشة ناقص هامش شريط العنوان وشريط المهام.
+
+    التطبيق يبدأ بملء الشاشة، وهذا هو المقاس الذي يعود إليه المفتاح F.
+    الهامش ثابت بالبكسل لا بالنسبة، فتكبر النافذة مع الشاشة
+    وتبقى مقروءة على الشاشات الصغيرة دون أن تخرج عنها.
+    """
+    screen_width, screen_height = _screen_size()
+    if screen_width <= 0 or screen_height <= 0:
+        return 1280, 720
+
+    margin_x = max(48, round(screen_width * 0.03))
+    margin_y = max(96, round(screen_height * 0.10))
+    width = max(640, min(screen_width - margin_x, screen_width))
+    height = max(480, min(screen_height - margin_y, screen_height))
+    return width, height
 
 
 def _create_app_window() -> None:
-    """Create a resizable window without enabling fullscreen mode."""
+    """Open the display fullscreen, whatever the screen size is.
+
+    The windowed size is set first (screen minus the title and task bars), so
+    pressing F has a sensible window to fall back to, then the window is put
+    into fullscreen so the first frame already fills the whole screen.
+    """
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, 960, 720)
+    width, height = _default_window_size()
+    cv2.resizeWindow(WINDOW_NAME, width, height)
+    cv2.setWindowProperty(
+        WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN
+    )
+
+
+def _window_size() -> tuple[int, int]:
+    """مقاس منطقة الرسم في النافذة الحالية، أو (0, 0) لو تعذّرت قراءته."""
+    try:
+        _, _, window_width, window_height = cv2.getWindowImageRect(WINDOW_NAME)
+    except Exception:
+        return 0, 0
+    if window_width <= 0 or window_height <= 0:
+        return 0, 0
+    return window_width, window_height
+
+
+def _resize_frame(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """يغيّر مقاس الإطار بأفضل طريقة: تنعيم عند التصغير وحدّة عند التكبير.
+
+    صورة الكاميرا تُكبَّر لتملأ منطقتها، فالتكبير بالـ CUBIC يطلع أنقى من
+    الـ AREA (تكلفته حوالي 0.1 مللي ثانية على 640x480).
+    """
+    frame_height, frame_width = frame.shape[:2]
+    shrinking = width < frame_width or height < frame_height
+    interpolation = cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
+    return cv2.resize(frame, (width, height), interpolation=interpolation)
+
+
+def _fit_frame(
+    frame: np.ndarray,
+    target_width: int,
+    target_height: int,
+    fill: tuple | None = None,
+) -> np.ndarray:
+    """يحوّل الإطار لمقاس الهدف مع الحفاظ على النسبة (أشرطة سوداء عند اللزوم)."""
+    frame_height, frame_width = frame.shape[:2]
+    scale = min(target_width / frame_width, target_height / frame_height)
+    new_width = max(1, round(frame_width * scale))
+    new_height = max(1, round(frame_height * scale))
+    resized = _resize_frame(frame, new_width, new_height)
+
+    if fill is None:
+        canvas = np.zeros((target_height, target_width, 3), dtype=np.uint8)
+    else:
+        canvas = np.empty((target_height, target_width, 3), dtype=np.uint8)
+        canvas[:] = fill
+    left = (target_width - new_width) // 2
+    top = (target_height - new_height) // 2
+    canvas[top:top + new_height, left:left + new_width] = resized
+    return canvas
+
+
+def _fill_frame(frame: np.ndarray, target_width: int, target_height: int) -> np.ndarray:
+    """يكبّر الإطار ليغطي المنطقة بالكامل ثم يقص الفائض من الجانبين."""
+    frame_height, frame_width = frame.shape[:2]
+    scale = max(target_width / frame_width, target_height / frame_height)
+    new_width = max(target_width, round(frame_width * scale))
+    new_height = max(target_height, round(frame_height * scale))
+    resized = _resize_frame(frame, new_width, new_height)
+    left = (new_width - target_width) // 2
+    top = (new_height - target_height) // 2
+    return resized[top:top + target_height, left:left + target_width].copy()
+
+
+def _fit_camera_to_pane(
+    frame: np.ndarray, pane_width: int, pane_height: int
+) -> np.ndarray:
+    """يضع صورة الكاميرا في منطقة الكاميرا بأكبر حجم وأقل قصّ ممكن.
+
+    لما تكون المنطقة بنفس أبعاد الصورة تملاها بالكامل: لا فراغ ميت ولا قصّ.
+    ولو كانت أضيق نقصّ من الجانبين بشرط ألا يتجاوز القصّ الحد المسموح، وإلا
+    نعرض الصورة كاملة مع أشرطة صغيرة بدل أن تُقطع يد الناطق من الحافة.
+    """
+    frame_height, frame_width = frame.shape[:2]
+    if frame_width <= 0 or frame_height <= 0 or pane_width <= 0 or pane_height <= 0:
+        return frame
+
+    frame_aspect = frame_width / frame_height
+    pane_aspect = pane_width / pane_height
+
+    # نسبة القصّ لو غطّت الصورة المنطقة بالكامل، في البعدين
+    scale = max(pane_width / frame_width, pane_height / frame_height)
+    crop_x = max(0.0, 1.0 - pane_width / (frame_width * scale))
+    crop_y = max(0.0, 1.0 - pane_height / (frame_height * scale))
+    if max(crop_x, crop_y) <= MAX_CAMERA_CROP_RATIO + 1e-6:
+        return _fill_frame(frame, pane_width, pane_height)
+    return _fit_frame(frame, pane_width, pane_height, fill=COLOR_PANEL)
 
 
 def _letterbox_for_window(frame: np.ndarray) -> np.ndarray:
     """Fit the camera frame inside the current window without stretching it."""
-    rect = cv2.getWindowImageRect(WINDOW_NAME)
-    _, _, window_width, window_height = rect
+    window_width, window_height = _window_size()
     if window_width <= 0 or window_height <= 0:
         return frame
-
-    frame_height, frame_width = frame.shape[:2]
-    scale = min(window_width / frame_width, window_height / frame_height)
-    new_width = max(1, round(frame_width * scale))
-    new_height = max(1, round(frame_height * scale))
-    resized = cv2.resize(
-        frame, (new_width, new_height), interpolation=cv2.INTER_AREA
-    )
-
-    canvas = np.zeros((window_height, window_width, 3), dtype=np.uint8)
-    left = (window_width - new_width) // 2
-    top = (window_height - new_height) // 2
-    canvas[top:top + new_height, left:left + new_width] = resized
-    return canvas
+    return _fit_frame(frame, window_width, window_height)
 
 
 # ---------------------------------------------------------------------------
@@ -814,16 +1653,22 @@ def run_realtime(
                 print("=" * 62)
                 print("       Wesal AI — تواصل ثنائي الاتجاه (جاهز للتشغيل)")
                 print("=" * 62)
-                print("Q: خروج | M: تبديل الوضع | C: مسح | Space: مسافة | Backspace: حذف")
+                print("Q: خروج | M: تبديل الوضع | C: مسح | F: ملء الشاشة | Space: مسافة | Backspace: حذف")
                 print("T: TTS | S: STT | R: قراءة")
                 print("=" * 62)
 
                 last_printed_text = ""
+                last_logged_label = ""
+                last_spoken_sentence = ""
+                spoken_word_count = 0
+                started = False
+                # العرض يبدأ بملء الشاشة، فالمفتاح F هو الذي يرجع لنافذة عادية
+                fullscreen = True
                 prev_text = ""
                 last_printed_stt_status = ""
-                last_spoken_word = ""
-                last_spoken_at = 0.0
                 failed_reads = 0
+                fps_window_start = time.monotonic()
+                fps_window_frames = 0
 
                 while cap.isOpened():
                     ret, frame = cap.read()
@@ -840,12 +1685,27 @@ def run_realtime(
                     failed_reads = 0
                     frame = cv2.flip(frame, 1)
 
+                    # نافذة الكلمات بتتقاس بمدة الإشارة، فبنقيس معدل إطارات
+                    # الكاميرا مرة كل ثانية ونظبّط حجم النافذة عليه
+                    fps_window_frames += 1
+                    fps_elapsed = time.monotonic() - fps_window_start
+                    if fps_elapsed >= 1.0:
+                        word_tracker.set_fps(fps_window_frames / fps_elapsed)
+                        fps_window_frames = 0
+                        fps_window_start = time.monotonic()
+
                     current_mode = state.get_mode()
-                    features = extractor.extract_normalized(frame)
+                    if current_mode == "words":
+                        # نموذج الكلمات متدرب على 65 قيمة: شكل اليد + إحداثيات
+                        # الرسغ في الصورة، ودي اللي extract_word_frame بيرجّعها
+                        features = extractor.extract_word_frame(frame)
+                    else:
+                        features = extractor.extract_normalized(frame)
 
                     hand_status = "NO HAND"
                     pred_label = ""
                     conf = 0.0
+                    new_word = ""
 
                     if current_mode == "words":
                         if words_estimator is None:
@@ -867,15 +1727,7 @@ def run_realtime(
 
                             if triggered and arabic_word and conf >= WORD_CONFIDENCE_THRESHOLD:
                                 state.set_sign_text(arabic_word)
-                                now = time.monotonic()
-                                can_speak = (
-                                    arabic_word != last_spoken_word
-                                    or (now - last_spoken_at) >= WORD_SPEAK_COOLDOWN_S
-                                )
-                                if tts and tts.auto_speak and can_speak:
-                                    tts.speak(arabic_word)
-                                    last_spoken_word = arabic_word
-                                    last_spoken_at = now
+                                new_word = arabic_word
 
                         current_text = state.get_sign_text()
                         english_seq = pred_label
@@ -895,11 +1747,6 @@ def run_realtime(
                         current_text = dedup.get_text()
                         state.set_sign_text(current_text)
 
-                        if tts and current_text.endswith(" ") and not prev_text.endswith(" "):
-                            words = current_text.strip().split()
-                            if words:
-                                tts.speak(words[-1])
-
                         prev_text = current_text
                         english_seq = " ".join(
                             ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
@@ -914,26 +1761,61 @@ def run_realtime(
                         print(f"\n{stt_status}", flush=True)
                         last_printed_stt_status = stt_status
 
-                    tts_on = bool(tts and tts.auto_speak)
-                    stt_active = bool(stt and stt.is_listening)
-                    _draw_realtime_overlay(
-                        frame,
-                        hand_status=hand_status,
-                        prediction=pred_label,
-                        confidence=conf,
-                        text_sequence=english_seq,
-                        arabic_text=current_text,
-                        tts_active=tts_on,
-                        stt_active=stt_active,
-                        has_stt_text=bool(stt_text),
-                        stt_has_error=stt_has_error,
-                        confidence_threshold=dedup.confidence_threshold,
-                        mode=current_mode,
+                    if pred_label and pred_label != last_logged_label:
+                        print(
+                            f"\n[Model] {pred_label} — confidence {conf:.2f}",
+                            flush=True,
+                        )
+                        last_logged_label = pred_label
+
+                    # النطق: أحدث كلمة فوراً بلا طابور —
+                    # والكلمة الجديدة تلغي ما قبلها وتوقف ما يُنطق الآن.
+                    if started and tts is not None and tts.auto_speak:
+                        unit = ""
+                        if current_mode == "words":
+                            unit = new_word
+                        elif current_text != current_text.rstrip():
+                            parts = current_text.split()
+                            if len(parts) > spoken_word_count:
+                                unit = parts[-1]
+                                spoken_word_count = len(parts)
+                        if unit:
+                            tts.speak_latest(unit)
+                            print(f"\n[TTS] ينطق: {unit}")
+
+                    cv2.imshow(
+                        WINDOW_NAME,
+                        _compose_display(
+                            frame,
+                            stage=STAGE_LIVE if started else STAGE_START,
+                            hand_status=hand_status,
+                            prediction=pred_label,
+                            text_sequence=english_seq,
+                            arabic_text=current_text,
+                            mode=current_mode,
+                            speaking=bool(tts is not None and tts.is_speaking()),
+                            speech_text=stt_text,
+                        ),
                     )
 
-                    cv2.imshow(WINDOW_NAME, _letterbox_for_window(frame))
-
                     key = cv2.waitKey(1) & 0xFF
+
+                    if not started:
+                        if key == ord(" "):
+                            started = True
+                            print("\n[App] بدأ التشغيل — وجّه الكاميرا نحو الناطق.")
+                        elif key == ord("q"):
+                            break
+                        elif key == ord("f"):
+                            fullscreen = not fullscreen
+                            cv2.setWindowProperty(
+                                WINDOW_NAME,
+                                cv2.WND_PROP_FULLSCREEN,
+                                cv2.WINDOW_FULLSCREEN
+                                if fullscreen
+                                else cv2.WINDOW_NORMAL,
+                            )
+                        continue
 
                     if key == ord("q"):
                         break
@@ -942,15 +1824,28 @@ def run_realtime(
                         next_mode = "words" if state.get_mode() == "letters" else "letters"
                         state.set_mode(next_mode)
                         word_tracker.reset()
-                        last_spoken_word = ""
                         print(f"\n[Mode] تم التبديل إلى وضع: {next_mode.upper()}")
+
+                    elif key == ord("f"):
+                        fullscreen = not fullscreen
+                        cv2.setWindowProperty(
+                            WINDOW_NAME,
+                            cv2.WND_PROP_FULLSCREEN,
+                            cv2.WINDOW_FULLSCREEN
+                            if fullscreen
+                            else cv2.WINDOW_NORMAL,
+                        )
+                        print(
+                            f"\n[Display] {'ملء الشاشة' if fullscreen else 'نافذة عادية'}"
+                        )
 
                     elif key == ord("c"):
                         dedup.clear()
                         word_tracker.reset()
                         last_printed_text = ""
                         prev_text = ""
-                        last_spoken_word = ""
+                        last_spoken_sentence = ""
+                        spoken_word_count = 0
                         state.set_sign_text("")
                         print("\rتم مسح النص بالكامل!             ", end="", flush=True)
 
@@ -986,7 +1881,7 @@ def run_realtime(
                     elif key == ord("r"):
                         sign_sentence = state.get_sign_text().strip()
                         if tts and sign_sentence:
-                            tts.speak(sign_sentence, force=True)
+                            tts.speak_latest(sign_sentence, force=True)
                             print(f"\n[TTS] ينطق الإشارة: {sign_sentence}")
                         elif not sign_sentence:
                             print("\n[Info] لا يوجد نص إشارة لنطقه بعد.")
@@ -1030,4 +1925,36 @@ def run_realtime(
 
 
 if __name__ == "__main__":
-    run_realtime()
+    if "--preview" in sys.argv:
+        index = sys.argv.index("--preview")
+        output_path = (
+            sys.argv[index + 1]
+            if len(sys.argv) > index + 1
+            else os.path.join(PROJECT_ROOT, "ui_preview.png")
+        )
+        stage = STAGE_LIVE
+        speaking = False
+        extra = {}
+        for flag, key in (
+            ("--arabic-text", "arabic_text"),
+            ("--speech-text", "speech_text"),
+            ("--prediction", "prediction"),
+            ("--mode", "mode"),
+            ("--width", "width"),
+            ("--height", "height"),
+        ):
+            if flag in sys.argv and len(sys.argv) > sys.argv.index(flag) + 1:
+                value = sys.argv[sys.argv.index(flag) + 1]
+                extra[key] = int(value) if key in ("width", "height") else value
+        if "--stage" in sys.argv:
+            stage_name = sys.argv[sys.argv.index("--stage") + 1]
+            if stage_name == "start":
+                stage = STAGE_START
+            elif stage_name == "speaking":
+                speaking = True
+        saved_path = _render_overlay_preview(
+            output_path, stage=stage, speaking=speaking, **extra
+        )
+        print(f"[Preview] تم حفظ صورة الواجهة في: {saved_path}")
+    else:
+        run_realtime()

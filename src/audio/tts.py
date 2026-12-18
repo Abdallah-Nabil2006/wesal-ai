@@ -43,8 +43,10 @@ class ArabicTTS:
         self.voice = voice
         self.auto_speak = auto_speak
         self.edge_timeout = edge_timeout
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: queue.Queue = queue.Queue()
         self._running = True
+        self._generation = 0
+        self._speaking = False
         self._last_spoken_text = ""
         self._last_spoken_time = 0.0
         self._mixer_ready = False
@@ -90,6 +92,43 @@ class ArabicTTS:
         self._last_spoken_time = now
         self._queue.put(clean_text)
 
+    def speak_latest(self, text: str, force: bool = False) -> None:
+        """ينطق أحدث نص فقط، ويسقط أي نص قديم ما زال منتظرًا أو قيد التشغيل."""
+        if not self._running or not text or not text.strip():
+            return
+
+        if not self.auto_speak and not force:
+            return
+
+        clean_text = text.strip()
+        now = time.time()
+
+        if (
+            not force
+            and clean_text == self._last_spoken_text
+            and (now - self._last_spoken_time) < 2.0
+        ):
+            return
+
+        self._last_spoken_text = clean_text
+        self._last_spoken_time = now
+        self._generation += 1
+        self._drop_pending()
+        self._queue.put((self._generation, clean_text))
+
+    def _drop_pending(self) -> None:
+        """يفرّغ قائمة الانتظار من أي نص لم يبدأ بعد."""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                return
+            self._queue.task_done()
+
+    def is_speaking(self) -> bool:
+        """هل هناك نطق جارٍ الآن أو نص منتظر؟"""
+        return self._speaking or not self._queue.empty()
+
     def _init_offline_engine(self):
         """Initialize pyttsx3 inside the worker thread and select an Arabic voice if installed."""
         if not _PYTTSX3_AVAILABLE:
@@ -122,14 +161,23 @@ class ArabicTTS:
         try:
             while self._running:
                 try:
-                    text = self._queue.get(timeout=0.2)
+                    item = self._queue.get(timeout=0.2)
                 except queue.Empty:
                     continue
 
+                generation, text = item if isinstance(item, tuple) else (None, item)
+                if generation is not None and generation != self._generation:
+                    self._queue.task_done()
+                    continue
+
+                self._speaking = True
                 try:
                     if _EDGE_TTS_AVAILABLE and self._mixer_ready:
                         loop.run_until_complete(
-                            asyncio.wait_for(self._speak_edge(text), timeout=self.edge_timeout)
+                            asyncio.wait_for(
+                                self._speak_edge(text, generation),
+                                timeout=self.edge_timeout,
+                            )
                         )
                     else:
                         self._speak_fallback(text, offline_engine)
@@ -137,11 +185,12 @@ class ArabicTTS:
                     print(f"[Audio Warning] Edge-TTS failed ({exc}), switching to offline fallback...")
                     self._speak_fallback(text, offline_engine)
                 finally:
+                    self._speaking = False
                     self._queue.task_done()
         finally:
             loop.close()
 
-    async def _speak_edge(self, text: str):
+    async def _speak_edge(self, text: str, generation: int | None = None):
         """Stream synthesized audio into memory (RAM) and play without disk I/O."""
         communicate = edge_tts.Communicate(text, self.voice)
         audio_bytes = io.BytesIO()
@@ -159,6 +208,9 @@ class ArabicTTS:
 
         try:
             while pygame.mixer.music.get_busy() and self._running:
+                if generation is not None and generation != self._generation:
+                    pygame.mixer.music.stop()
+                    break
                 time.sleep(0.05)
         finally:
             if hasattr(pygame.mixer.music, "unload"):
