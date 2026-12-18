@@ -247,7 +247,7 @@ def test_realtime_overlay_empty_arabic_text_does_not_show_fallback(monkeypatch):
     assert not any(text.startswith("TEXT (FALLBACK):") for text in rendered_text)
 
 
-def test_mode_switch_and_words_window_prediction():
+def test_words_window_collects_a_whole_sign_then_resamples_before_predicting():
     app_mod = importlib.import_module("3_run_app")
     state = app_mod.AppState()
     assert state.get_mode() == "letters"
@@ -258,27 +258,107 @@ def test_mode_switch_and_words_window_prediction():
     class _DummyWordModel:
         classes_ = np.array(["salam", "fever"])
 
+        def __init__(self):
+            self.seen_shapes = []
+
         def predict_proba(self, batch):
-            assert batch.shape == (1, app_mod.WORD_SEQ_LEN, app_mod.WORD_FEATURE_DIM)
+            self.seen_shapes.append(batch.shape)
             return np.array([[0.92, 0.08]], dtype=np.float32)
 
-    tracker = app_mod.WordWindowTracker(
-        seq_len=app_mod.WORD_SEQ_LEN,
-        feature_dim=app_mod.WORD_FEATURE_DIM,
-        stride=1,
-        motion_threshold=0.0,
-    )
-    triggered_any = False
-    for idx in range(app_mod.WORD_SEQ_LEN + 1):
-        feat = np.full(app_mod.WORD_FEATURE_DIM, idx * 0.05, dtype=np.float32)
-        label, arabic_word, conf, triggered = tracker.push_and_maybe_predict(
-            feat, _DummyWordModel()
+    model = _DummyWordModel()
+    tracker = app_mod.WordWindowTracker(cooldown_frames=0)
+
+    results = []
+    # إشارة بتتحرك حوالي 1.5 ثانية (45 فريم على 30 إطار/ثانية)
+    for idx in range(45):
+        feat = np.full(
+            app_mod.WORD_FEATURE_DIM, 0.1 * np.sin(idx / 3.0), dtype=np.float32
         )
-        if triggered:
-            triggered_any = True
-            assert label == "salam"
-            assert arabic_word == "سلام"
-            assert conf > 0.9
+        results.append(tracker.push_and_maybe_predict(feat, model))
+
+    # ماينفعش يتنبأ وإحنا لسه في نص الإشارة
+    assert not any(result[3] for result in results)
+    assert model.seen_shapes == []
+
+    # توقف قصير بعد الحركة = الإشارة خلصت
+    for _ in range(app_mod.WORD_PAUSE_FRAMES + 1):
+        results.append(
+            tracker.push_and_maybe_predict(
+                np.zeros(app_mod.WORD_FEATURE_DIM, dtype=np.float32), model
+            )
+        )
+
+    triggered = [result for result in results if result[3]]
+    assert len(triggered) == 1
+    label, arabic_word, confidence, _ = triggered[0]
+    assert label == "salam"
+    assert arabic_word == app_mod.WORD_TO_ARABIC["salam"]
+    assert confidence > 0.9
+    # الموديل بياخد (1, 30, 65) زي وقت التدريب، مش 30 فريم خام
+    assert model.seen_shapes == [
+        (1, app_mod.WORD_SEQ_LEN, app_mod.WORD_FEATURE_DIM)
+    ]
+
+
+def test_words_window_covers_the_sign_duration_at_the_measured_frame_rate():
+    app_mod = importlib.import_module("3_run_app")
+    tracker = app_mod.WordWindowTracker()
+
+    tracker.set_fps(30.0)
+    assert tracker.window_frames == round(30.0 * app_mod.WORD_WINDOW_SECONDS)
+
+    tracker.set_fps(15.0)
+    assert tracker.window_frames == round(15.0 * app_mod.WORD_WINDOW_SECONDS)
+
+    # النافذة القديمة كانت 30 فريم خام = ثانية واحدة على 30 إطار/ثانية
+    tracker.set_fps(30.0)
+    assert tracker.window_frames > app_mod.WORD_SEQ_LEN
+
+
+def test_word_features_carry_the_wrist_position_used_in_training():
+    app_mod = importlib.import_module("3_run_app")
+
+    shape_only = np.zeros(63, dtype=np.float32)
+    features = app_mod._build_word_frame_features(shape_only, wrist_xy=(0.31, 0.62))
+
+    assert features.shape == (app_mod.WORD_FEATURE_DIM,)
+    assert features[63] == pytest.approx(0.31)
+    assert features[64] == pytest.approx(0.62)
+
+    # من غير إحداثيات الرسغ ماينفعش نخترع قيم مكانها
+    assert app_mod._build_word_frame_features(shape_only) is None
+
+    ready = np.arange(app_mod.WORD_FEATURE_DIM, dtype=np.float32)
+    assert np.array_equal(app_mod._build_word_frame_features(ready), ready)
+
+
+def test_extract_word_frame_appends_the_absolute_wrist(monkeypatch):
+    from src.vision.hand_extractor import HandExtractor
+
+    app_mod = importlib.import_module("3_run_app")
+
+    class _Landmark:
+        def __init__(self, x, y, z=0.0):
+            self.x, self.y, self.z = x, y, z
+
+    landmarks = [_Landmark(0.31, 0.62)] + [
+        _Landmark(0.4 + index * 0.01, 0.5, 0.0) for index in range(20)
+    ]
+
+    extractor = object.__new__(HandExtractor)
+    extractor.align_rotation = False
+    monkeypatch.setattr(extractor, "_detect_raw_landmarks", lambda frame: landmarks)
+    monkeypatch.setattr(
+        extractor,
+        "normalize_landmarks",
+        lambda lm, align_rotation=False: np.zeros(63, dtype=np.float32),
+    )
+
+    vector = extractor.extract_word_frame(np.zeros((8, 8, 3), dtype=np.uint8))
+
+    assert vector.shape == (app_mod.WORD_FEATURE_DIM,)
+    assert vector[63] == pytest.approx(0.31)
+    assert vector[64] == pytest.approx(0.62)
 
 
 def test_missing_words_model_is_handled_gracefully(tmp_path):
