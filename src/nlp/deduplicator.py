@@ -95,7 +95,10 @@ class Deduplicator:
         return self.text
 
     def clear(self):
-        self.text = ""
+        return self.set_text("")
+
+    def set_text(self, text: str) -> str:
+        self.text = text or ""
 
         self.candidate_char = None
         self.candidate_frames = 0

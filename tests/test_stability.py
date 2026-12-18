@@ -66,3 +66,13 @@ def test_default_repeat_delay_preserves_immediate_repeat_after_release():
     assert dedup.update("ا") == "ا"
     assert dedup.update(None) == "ا"
     assert dedup.update("ا") == "اا"
+
+
+def test_set_text_resets_tracking_and_preserves_sentence():
+    dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+
+    assert dedup.update("ا") == "ا"
+    assert dedup.set_text("اسمي") == "اسمي"
+    assert dedup.get_text() == "اسمي"
+    assert dedup.add_space() == "اسمي "
+    assert dedup.update("ا") == "اسمي ا"

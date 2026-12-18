@@ -290,15 +290,55 @@ def _load_words_artifact(words_model_path: str = WORDS_MODEL_PATH):
         return pickle.load(fh)
 
 
+def _set_single_thread_inference(estimator) -> None:
+    """يضبط n_jobs=1 على الموديل أو خطوات الـ Pipeline لتفادي تأخير التنبؤ الفردي."""
+    if estimator is None:
+        return
+    if hasattr(estimator, "named_steps") and hasattr(estimator.named_steps, "values"):
+        for step in estimator.named_steps.values():
+            if hasattr(step, "n_jobs"):
+                step.n_jobs = 1
+    if hasattr(estimator, "n_jobs"):
+        estimator.n_jobs = 1
+
+
 def _extract_model_estimator(artifact):
     """يستخرج الـ estimator سواء كان الكائن موديل مباشر أو dict يحتوي عليه."""
     if artifact is None:
         return None
+    estimator = artifact
     if isinstance(artifact, dict):
         for key in ("pipeline", "model", "estimator", "classifier"):
             if key in artifact and artifact[key] is not None:
-                return artifact[key]
-    return artifact
+                estimator = artifact[key]
+                break
+    _set_single_thread_inference(estimator)
+    return estimator
+
+
+def _append_word_to_text(existing_text: str, word: str) -> str:
+    """يضيف الكلمة الجديدة إلى الجملة الحالية بفاصل مسافة واحدة عند الحاجة."""
+    word = (word or "").strip()
+    if not word:
+        return existing_text
+    base = existing_text.rstrip()
+    if not base:
+        return word
+    return f"{base} {word}"
+
+
+def _sync_state_on_mode_switch(state, dedup, next_mode: str) -> str:
+    """يحافظ على الجملة متزامنة بين AppState و Deduplicator عند تبديل الوضع."""
+    existing = state.get_sign_text()
+    if next_mode == "letters":
+        dedup.set_text(existing)
+        if existing and not existing.endswith(" "):
+            dedup.add_space()
+        synced = dedup.get_text()
+        state.set_sign_text(synced)
+        return synced
+    dedup.set_text(existing)
+    return existing
 
 
 def _build_word_frame_features(
@@ -930,13 +970,28 @@ def _draw_legend(
     scale: float,
     active: tuple = (),
     primary: tuple = (),
+    tts_enabled: bool = True,
+    stt_listening: bool = False,
 ) -> None:
     """دليل المفاتيح: كل مفتاح داخل شريحة صغيرة ووصفه بجانبه.
 
     ``active`` هي المفاتيح المتاحة الآن (نص أوضح)، و``primary`` هي الإجراء
     الأساسي وحده الذي يأخذ لون التمييز.
     """
-    rows = len(CONTROL_LEGEND)
+    legend_rows = tuple(
+        (
+            key,
+            f"Auto-speak: {'ON' if tts_enabled else 'OFF'}"
+            if key == "T"
+            else (
+                f"Microphone: {'ON' if stt_listening else 'OFF'}"
+                if key == "S"
+                else action
+            ),
+        )
+        for key, action in CONTROL_LEGEND
+    )
+    rows = len(legend_rows)
     line_height = max(10, (bottom - top) // max(1, rows))
     font = cv2.FONT_HERSHEY_SIMPLEX
     chip_pad = max(3, round(line_height * 0.16))
@@ -950,11 +1005,11 @@ def _draw_legend(
         weight = max(1, round(size * 2.4))
         key_width = max(
             cv2.getTextSize(key, font, size, weight)[0][0]
-            for key, _ in CONTROL_LEGEND
+            for key, _ in legend_rows
         )
         widest = max(
             cv2.getTextSize(action, font, size, weight)[0][0]
-            for _, action in CONTROL_LEGEND
+            for _, action in legend_rows
         )
         if size <= 0.26 or key_width + chip_pad * 2 + gap + widest <= available:
             break
@@ -964,7 +1019,7 @@ def _draw_legend(
     chip_width = key_width + chip_pad * 2
     description_x = left + chip_width + gap
 
-    for index, (key, action) in enumerate(CONTROL_LEGEND):
+    for index, (key, action) in enumerate(legend_rows):
         row_top = top + index * line_height
         baseline = row_top + line_height - max(2, round(line_height * 0.22))
         text_h = cv2.getTextSize(key, font, size, weight)[0][1]
@@ -1178,6 +1233,9 @@ def _draw_realtime_overlay(
     speaking: bool = False,
     frame_aspect: float = 0.0,
     speech_text: str = "",
+    tts_enabled: bool = True,
+    stt_listening: bool = False,
+    stt_has_error: bool = False,
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
@@ -1247,7 +1305,7 @@ def _draw_realtime_overlay(
     )
     put_text(status, status_x, brand_y, status_size, status_color, status_weight)
 
-    # 2) الوضع + مؤشر النطق
+    # 2) الوضع + مؤشر النطق + مؤشرات TTS و MIC
     mode_label = "WORDS MODE" if mode == "words" else "LETTERS MODE"
     mode_y = brand_y + px(34)
     put_text(mode_label, content_left, mode_y, 0.44 * scale, COLOR_TEXT_DIM, max(1, px(1)))
@@ -1262,18 +1320,51 @@ def _draw_realtime_overlay(
             max(1, px(1)),
         )
 
+    def draw_status_badge(x: int, y: int, label: str, fg_color) -> int:
+        badge_size = max(0.26, 0.35 * scale)
+        badge_weight = max(1, px(1))
+        (tw, th), _ = cv2.getTextSize(label, font, badge_size, badge_weight)
+        pad_x = max(4, px(6))
+        pad_y = max(2, px(3))
+        right_edge = min(content_right, x + tw + pad_x * 2)
+        cv2.rectangle(
+            frame,
+            (x, max(1, y - th - pad_y)),
+            (right_edge, min(height - 1, y + pad_y)),
+            COLOR_CHIP,
+            -1,
+        )
+        put_text(label, x + pad_x, y, badge_size, fg_color, badge_weight)
+        return right_edge
+
+    status_row_y = mode_y + px(24)
+    tts_label = "TTS: ON" if tts_enabled else "TTS: OFF"
+    tts_color = COLOR_OK if tts_enabled else COLOR_HINT
+    tts_right = draw_status_badge(content_left, status_row_y, tts_label, tts_color)
+
+    if stt_listening:
+        mic_label = "MIC: ON"
+        mic_color = COLOR_SPEECH
+    elif stt_has_error:
+        mic_label = "MIC: ERR"
+        mic_color = COLOR_BAD
+    else:
+        mic_label = "MIC: OFF"
+        mic_color = COLOR_HINT
+    draw_status_badge(tts_right + max(5, px(8)), status_row_y, mic_label, mic_color)
+
     # 3) الجملة — العنصر الأكبر، لأن الشخص المقابل هو من يقرأها.
     # ارتفاعها محكوم كذلك بعرض اللوحة، فلا تتضخم على الشاشات العالية
     # حتى تبدو الكاميرا بجانبها صورة مصغّرة.
     put_text(
         SIGN_LABEL,
         content_left,
-        mode_y + px(30),
+        status_row_y + px(24),
         0.36 * scale,
         COLOR_TEXT_DIM,
         max(1, px(1)),
     )
-    bands = _panel_bands(height, scale, panel_width, mode_y + px(48))
+    bands = _panel_bands(height, scale, panel_width, status_row_y + px(40))
     sentence_top, sentence_bottom = bands["sentence"]
     if arabic_text.strip():
         if not _draw_arabic_paragraph(
@@ -1322,6 +1413,11 @@ def _draw_realtime_overlay(
 
     # 6) دليل المفاتيح
     legend_top, legend_bottom = bands["legend"]
+    active_keys = list(("R", "C") if arabic_text.strip() else ("SPACE",))
+    if tts_enabled:
+        active_keys.append("T")
+    if stt_listening:
+        active_keys.append("S")
     _draw_legend(
         frame,
         content_left,
@@ -1329,8 +1425,10 @@ def _draw_realtime_overlay(
         legend_top,
         legend_bottom,
         scale,
-        active=("R", "C") if arabic_text.strip() else ("SPACE",),
+        active=tuple(active_keys),
         primary=("R",) if arabic_text.strip() else (),
+        tts_enabled=tts_enabled,
+        stt_listening=stt_listening,
     )
 
 
@@ -1695,62 +1793,69 @@ def run_realtime(
                         fps_window_start = time.monotonic()
 
                     current_mode = state.get_mode()
-                    if current_mode == "words":
-                        # نموذج الكلمات متدرب على 65 قيمة: شكل اليد + إحداثيات
-                        # الرسغ في الصورة، ودي اللي extract_word_frame بيرجّعها
-                        features = extractor.extract_word_frame(frame)
-                    else:
-                        features = extractor.extract_normalized(frame)
-
                     hand_status = "NO HAND"
                     pred_label = ""
                     conf = 0.0
                     new_word = ""
+                    current_text = state.get_sign_text()
+                    english_seq = ""
 
-                    if current_mode == "words":
-                        if words_estimator is None:
-                            hand_status = "UNCERTAIN"
-                            pred_label = "no_words_model"
+                    if started:
+                        if current_mode == "words":
+                            # نموذج الكلمات متدرب على 65 قيمة: شكل اليد + إحداثيات
+                            # الرسغ في الصورة، ودي اللي extract_word_frame بيرجّعها
+                            features = extractor.extract_word_frame(frame)
                         else:
-                            word_feat = _build_word_frame_features(features)
-                            label, arabic_word, word_conf, triggered = word_tracker.push_and_maybe_predict(
-                                word_feat, words_estimator
+                            features = extractor.extract_normalized(frame)
+
+                        if current_mode == "words":
+                            if words_estimator is None:
+                                hand_status = "UNCERTAIN"
+                                pred_label = "no_words_model"
+                            else:
+                                word_feat = _build_word_frame_features(features)
+                                label, arabic_word, word_conf, triggered = word_tracker.push_and_maybe_predict(
+                                    word_feat, words_estimator
+                                )
+                                pred_label = label
+                                conf = word_conf
+                                if word_feat is None:
+                                    hand_status = "NO HAND"
+                                elif conf >= WORD_CONFIDENCE_THRESHOLD and label:
+                                    hand_status = "HAND DETECTED"
+                                else:
+                                    hand_status = "UNCERTAIN"
+
+                                if triggered and arabic_word and conf >= WORD_CONFIDENCE_THRESHOLD:
+                                    updated_text = _append_word_to_text(
+                                        state.get_sign_text(), arabic_word
+                                    )
+                                    state.set_sign_text(updated_text)
+                                    dedup.set_text(updated_text)
+                                    new_word = arabic_word
+
+                            current_text = state.get_sign_text()
+                            english_seq = pred_label
+                        else:
+                            if features is not None:
+                                pred_label, conf = clf.predict_with_confidence(features)
+                                arabic_char = FOLDER_TO_ARABIC.get(pred_label, pred_label)
+                                dedup.update(arabic_char, conf)
+
+                                if conf >= dedup.confidence_threshold:
+                                    hand_status = "HAND DETECTED"
+                                else:
+                                    hand_status = "UNCERTAIN"
+                            else:
+                                dedup.update(None)
+
+                            current_text = dedup.get_text()
+                            state.set_sign_text(current_text)
+
+                            prev_text = current_text
+                            english_seq = " ".join(
+                                ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
                             )
-                            pred_label = label
-                            conf = word_conf
-                            if word_feat is None:
-                                hand_status = "NO HAND"
-                            elif conf >= WORD_CONFIDENCE_THRESHOLD and label:
-                                hand_status = "HAND DETECTED"
-                            else:
-                                hand_status = "UNCERTAIN"
-
-                            if triggered and arabic_word and conf >= WORD_CONFIDENCE_THRESHOLD:
-                                state.set_sign_text(arabic_word)
-                                new_word = arabic_word
-
-                        current_text = state.get_sign_text()
-                        english_seq = pred_label
-                    else:
-                        if features is not None:
-                            pred_label, conf = clf.predict_with_confidence(features)
-                            arabic_char = FOLDER_TO_ARABIC.get(pred_label, pred_label)
-                            dedup.update(arabic_char, conf)
-
-                            if conf >= dedup.confidence_threshold:
-                                hand_status = "HAND DETECTED"
-                            else:
-                                hand_status = "UNCERTAIN"
-                        else:
-                            dedup.update(None)
-
-                        current_text = dedup.get_text()
-                        state.set_sign_text(current_text)
-
-                        prev_text = current_text
-                        english_seq = " ".join(
-                            ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
-                        )
 
                     if current_text != last_printed_text:
                         print(f"\rالنص المتكوّن: {current_text}       ", end="", flush=True)
@@ -1795,6 +1900,9 @@ def run_realtime(
                             mode=current_mode,
                             speaking=bool(tts is not None and tts.is_speaking()),
                             speech_text=stt_text,
+                            tts_enabled=state.tts_enabled,
+                            stt_listening=bool(stt is not None and stt.is_listening),
+                            stt_has_error=stt_has_error,
                         ),
                     )
 
@@ -1823,6 +1931,7 @@ def run_realtime(
                     elif key == ord("m"):
                         next_mode = "words" if state.get_mode() == "letters" else "letters"
                         state.set_mode(next_mode)
+                        _sync_state_on_mode_switch(state, dedup, next_mode)
                         word_tracker.reset()
                         print(f"\n[Mode] تم التبديل إلى وضع: {next_mode.upper()}")
 
@@ -1851,11 +1960,15 @@ def run_realtime(
 
                     elif key == ord(" "):
                         if state.get_mode() == "letters":
-                            dedup.add_space()
+                            state.set_sign_text(dedup.add_space())
 
                     elif key in (8, 127):
                         if state.get_mode() == "letters":
-                            dedup.backspace()
+                            state.set_sign_text(dedup.backspace())
+                        else:
+                            updated = state.get_sign_text()[:-1]
+                            state.set_sign_text(updated)
+                            dedup.set_text(updated)
 
                     elif key == ord("t"):
                         if tts:

@@ -183,9 +183,11 @@ def test_legend_keeps_every_row_inside_the_panel(monkeypatch):
         return frame
 
     monkeypatch.setattr(app_mod.cv2, "putText", capture)
-    legend_texts = {key for key, _ in app_mod.CONTROL_LEGEND} | {
-        action for _, action in app_mod.CONTROL_LEGEND
-    }
+    legend_texts = (
+        {key for key, _ in app_mod.CONTROL_LEGEND}
+        | {action for _, action in app_mod.CONTROL_LEGEND}
+        | {"Auto-speak: ON", "Auto-speak: OFF", "Microphone: ON", "Microphone: OFF"}
+    )
 
     for width, height in ((1280, 720), (1366, 768), (1920, 1080), (2560, 1440)):
         drawn.clear()
@@ -460,3 +462,195 @@ def test_transcript_keeps_only_the_newest_lines():
     assert 0 < len(lines) <= 3
     assert text.split()[-1] in lines[-1]
     assert "أهلاً" not in " ".join(lines)
+
+
+def test_extract_model_estimator_sets_n_jobs_to_one():
+    from sklearn.ensemble import ExtraTreesClassifier
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    app_mod = importlib.import_module("3_run_app")
+
+    direct = ExtraTreesClassifier(n_estimators=2, n_jobs=-1)
+    extracted_direct = app_mod._extract_model_estimator(direct)
+    assert extracted_direct is direct
+    assert extracted_direct.n_jobs == 1
+
+    pipe = Pipeline([
+        ("scaler", StandardScaler()),
+        ("clf", ExtraTreesClassifier(n_estimators=2, n_jobs=-1)),
+    ])
+    extracted_pipe = app_mod._extract_model_estimator({"pipeline": pipe})
+    assert extracted_pipe is pipe
+    assert extracted_pipe.named_steps["clf"].n_jobs == 1
+
+
+def test_start_screen_skips_inference_and_text_mutation(monkeypatch):
+    app_mod = importlib.import_module("3_run_app")
+
+    class DummyReport:
+        model_ready = True
+        hand_landmarker_ready = True
+
+    class DummyClf:
+        def __new__(cls):
+            return clf_instance
+
+        def __init__(self):
+            self.predict_calls = 0
+
+        @staticmethod
+        def load(_path):
+            return object()
+
+        def predict_with_confidence(self, _features):
+            self.predict_calls += 1
+            return "alef", 0.99
+
+    class DummyExtractor:
+        def __init__(self, static_mode=False):
+            self.extract_calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_normalized(self, _frame):
+            self.extract_calls += 1
+            return np.zeros(63, dtype=np.float32)
+
+        def extract_word_frame(self, _frame):
+            self.extract_calls += 1
+            return np.zeros(app_mod.WORD_FEATURE_DIM, dtype=np.float32)
+
+    class DummyCap:
+        def __init__(self):
+            self.reads = 0
+
+        def isOpened(self):
+            return self.reads < 2
+
+        def read(self):
+            self.reads += 1
+            return True, np.zeros((240, 320, 3), dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    clf_instance = object.__new__(DummyClf)
+    clf_instance.__init__()
+    extractor_instance = DummyExtractor()
+    shown_stages = []
+    keys = iter([-1, ord("q")])
+
+    monkeypatch.setattr(app_mod, "check_system_readiness", lambda **kw: DummyReport())
+    monkeypatch.setattr(app_mod, "print_readiness_screen", lambda _r: None)
+    monkeypatch.setattr(app_mod, "StaticSignClassifier", DummyClf)
+    monkeypatch.setattr(app_mod, "_load_words_artifact", lambda _p: None)
+    monkeypatch.setattr(app_mod, "HandExtractor", lambda static_mode=False: extractor_instance)
+    monkeypatch.setattr(app_mod, "ArabicTTS", None)
+    monkeypatch.setattr(app_mod, "ArabicSTT", None)
+    monkeypatch.setattr(app_mod, "_create_app_window", lambda: None)
+    monkeypatch.setattr(app_mod.cv2, "VideoCapture", lambda _idx: DummyCap())
+    monkeypatch.setattr(app_mod.cv2, "destroyAllWindows", lambda: None)
+    monkeypatch.setattr(app_mod.cv2, "waitKey", lambda _ms: next(keys, ord("q")))
+
+    def fake_compose(frame, **kwargs):
+        shown_stages.append((kwargs.get("stage"), kwargs.get("arabic_text")))
+        return frame
+
+    monkeypatch.setattr(app_mod, "_compose_display", fake_compose)
+    monkeypatch.setattr(app_mod.cv2, "imshow", lambda _name, _img: None)
+
+    app_mod.run_realtime()
+
+    assert extractor_instance.extract_calls == 0
+    assert clf_instance.predict_calls == 0
+    assert shown_stages == [
+        (app_mod.STAGE_START, ""),
+        (app_mod.STAGE_START, ""),
+    ]
+
+
+def test_append_words_and_preserve_sentence_across_mode_switches():
+    from src.nlp.deduplicator import Deduplicator
+
+    app_mod = importlib.import_module("3_run_app")
+    state = app_mod.AppState()
+    dedup = Deduplicator(stability_threshold=1, release_threshold=1)
+
+    # 1. Words mode: append multiple words
+    state.set_mode("words")
+    state.set_sign_text(app_mod._append_word_to_text(state.get_sign_text(), "اسمي"))
+    assert state.get_sign_text() == "اسمي"
+
+    # 2. Switch to Letters mode and fingerspell "عبدالله" (release between repeated 'ل')
+    state.set_mode("letters")
+    app_mod._sync_state_on_mode_switch(state, dedup, "letters")
+    prev_ch = None
+    for ch in "عبدالله":
+        if ch == prev_ch:
+            dedup.update(None)
+        dedup.update(ch, 0.95)
+        prev_ch = ch
+    state.set_sign_text(dedup.get_text())
+    assert state.get_sign_text() == "اسمي عبدالله"
+
+    # 3. Switch back to Words mode and append another word
+    state.set_mode("words")
+    app_mod._sync_state_on_mode_switch(state, dedup, "words")
+    assert state.get_sign_text() == "اسمي عبدالله"
+    state.set_sign_text(app_mod._append_word_to_text(state.get_sign_text(), "اليوم"))
+    assert state.get_sign_text() == "اسمي عبدالله اليوم"
+
+
+@pytest.mark.parametrize(
+    "tts_enabled,stt_listening,stt_has_error,expected_tts,expected_mic,expected_legend_tts,expected_legend_mic",
+    [
+        (True, False, False, "TTS: ON", "MIC: OFF", "Auto-speak: ON", "Microphone: OFF"),
+        (False, True, False, "TTS: OFF", "MIC: ON", "Auto-speak: OFF", "Microphone: ON"),
+        (False, False, True, "TTS: OFF", "MIC: ERR", "Auto-speak: OFF", "Microphone: OFF"),
+    ],
+)
+def test_tts_and_stt_status_badges_and_legend_reflect_state(
+    tts_enabled,
+    stt_listening,
+    stt_has_error,
+    expected_tts,
+    expected_mic,
+    expected_legend_tts,
+    expected_legend_mic,
+    monkeypatch,
+):
+    app_mod = importlib.import_module("3_run_app")
+    drawn = []
+    monkeypatch.setattr(
+        app_mod.cv2,
+        "putText",
+        lambda frame, text, org, *a, **k: drawn.append((text, org[1])) or frame,
+    )
+
+    app_mod._draw_realtime_overlay(
+        np.zeros((720, 1280, 3), dtype=np.uint8),
+        hand_status="HAND DETECTED",
+        prediction="alef",
+        text_sequence="alef",
+        arabic_text="أ",
+        tts_enabled=tts_enabled,
+        stt_listening=stt_listening,
+        stt_has_error=stt_has_error,
+    )
+
+    texts = [text for text, _ in drawn]
+    assert expected_tts in texts
+    assert expected_mic in texts
+    assert expected_legend_tts in texts
+    assert expected_legend_mic in texts
+    assert not any("CONFIDENCE" in text for text in texts)
+
+    tts_y = [y for text, y in drawn if text == expected_tts][0]
+    mic_y = [y for text, y in drawn if text == expected_mic][0]
+    sign_label_y = [y for text, y in drawn if text == app_mod.SIGN_LABEL][0]
+    assert tts_y == mic_y < sign_label_y

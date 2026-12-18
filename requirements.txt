@@ -4,7 +4,6 @@ scikit-learn
 xgboost
 opencv-python
 mediapipe==0.10.31
-torch
 pygame
 pyttsx3
 edge-tts
