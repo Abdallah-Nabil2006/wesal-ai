@@ -8,24 +8,28 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
+from src.config import (
+    HAND_LANDMARKER_PATH,
+    LETTER_FEATURE_DIM,
+    NUM_HAND_LANDMARKS,
+    PROJECT_ROOT,
+    WORD_FEATURE_DIM,
+)
+
 
 MODEL_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
     "hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 )
 
-_PROJECT_ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-)
-MODEL_PATH = os.path.join(_PROJECT_ROOT, "saved_models", "hand_landmarker.task")
+_PROJECT_ROOT = str(PROJECT_ROOT)
+MODEL_PATH = str(HAND_LANDMARKER_PATH)
 DOWNLOAD_TIMEOUT = 30.0
 EXPECTED_MODEL_FILES = {
     "hand_detector.tflite",
     "hand_landmarks_detector.tflite",
 }
-NUM_HAND_LANDMARKS = 21
-EXPECTED_FEATURE_DIM = NUM_HAND_LANDMARKS * 3  # 63
-WORD_FEATURE_DIM = EXPECTED_FEATURE_DIM + 2  # 65
+EXPECTED_FEATURE_DIM = LETTER_FEATURE_DIM  # 63
 MIN_SCALE_EPS = 1e-6
 MIDDLE_MCP_INDEX = 9  # قاعدة الإصبع الأوسط (محور الكف الأساسي)
 

@@ -3,43 +3,13 @@ import tkinter as tk
 from tkinter import filedialog
 import cv2
 import pandas as pd
+from src.config import (
+    ARABIC_INPUT_ALIASES,
+    ARABIC_TO_FOLDER,
+    LETTER_FEATURE_DIM,
+    LETTERS_DATA_DIR,
+)
 from src.vision.hand_extractor import HandExtractor
-
-
-# قاموس يربط الحرف العربي باسم الفولدر الإنجليزي الموحد
-ARABIC_TO_FOLDER = {
-    "أ": "alef",
-    "ا": "alef",  # لو حد كتب ألف من غير همزة السكريبت يقبلها برضه
-    "ب": "baa",
-    "ت": "taa",
-    "ث": "thaa",
-    "ج": "jeem",
-    "ح": "haa",
-    "خ": "khaa",
-    "د": "dal",
-    "ذ": "thal",
-    "ر": "raa",
-    "ز": "zay",
-    "س": "seen",
-    "ش": "sheen",
-    "ص": "sad",
-    "ض": "dad",
-    "ط": "tah",
-    "ظ": "zah",
-    "ع": "ain",
-    "غ": "ghain",
-    "ف": "faa",
-    "ق": "qaf",
-    "ك": "kaf",
-    "ل": "lam",
-    "م": "meem",
-    "ن": "noon",
-    "ه": "heh",
-    "هـ": "heh",
-    "و": "waw",
-    "ي": "yaa",
-    "ى": "yaa",
-}
 
 
 def pick_video_file() -> str:
@@ -106,11 +76,11 @@ def extract_to_csv(person_name: str, folder_name: str, arabic_char: str, video_s
         print("[تحذير] لم يتم اكتشاف أي يد في الفيديو! تأكد من الإضاءة ووضوح اليد.")
         return
 
-    output_dir = os.path.join("data", "letters", folder_name)
+    output_dir = os.path.join(str(LETTERS_DATA_DIR), folder_name)
     os.makedirs(output_dir, exist_ok=True)
     output_path = os.path.join(output_dir, f"{person_name}.csv")
 
-    columns = [f"f{i}" for i in range(63)]
+    columns = [f"f{i}" for i in range(LETTER_FEATURE_DIM)]
     df = pd.DataFrame(rows, columns=columns)
     df.to_csv(output_path, index=False)
 
@@ -125,11 +95,10 @@ if __name__ == "__main__":
         exit(1)
 
     char_input = input("2. اكتب الحرف بالعربي (مثال: أ / ب / ق / ع): ").strip()
-    if char_input not in ARABIC_TO_FOLDER:
+    target_folder = ARABIC_TO_FOLDER.get(char_input) or ARABIC_INPUT_ALIASES.get(char_input)
+    if target_folder is None:
         print(f"[خطأ] الحرف '{char_input}' غير موجود في القائمة! تأكد من كتابة حرف عربي صحيح.")
         exit(1)
-
-    target_folder = ARABIC_TO_FOLDER[char_input]
 
     mode = input("3. اضغط [1] لاختيار فيديو من الجهاز، أو [Enter] للتصوير بكاميرا اللابتوب: ").strip()
     if mode == "1":

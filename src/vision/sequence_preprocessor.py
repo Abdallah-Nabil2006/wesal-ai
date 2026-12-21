@@ -4,18 +4,25 @@ import json
 from pathlib import Path
 import numpy as np
 
+from src.config import (
+    WORD_FEATURE_DIM,
+    WORD_SEQ_LEN,
+    WORDS_PROCESSED_DIR,
+    WORDS_RAW_DIR,
+)
+
 
 # =====================================
 # Configuration
 # =====================================
 
-TARGET_SEQUENCE_LENGTH = 30
+TARGET_SEQUENCE_LENGTH = WORD_SEQ_LEN
 MIN_SEQUENCE_LENGTH = 10
-EXPECTED_FEATURE_DIM = 65
+EXPECTED_FEATURE_DIM = WORD_FEATURE_DIM
 MOTION_THRESHOLD = 0.004  # متوافق مع ارتعاش MediaPipe الطبيعي لكاميرا الويب
 
-DEFAULT_RAW_ROOT = Path("data") / "words" / "raw"
-DEFAULT_PROCESSED_ROOT = Path("data") / "words" / "processed"
+DEFAULT_RAW_ROOT = WORDS_RAW_DIR
+DEFAULT_PROCESSED_ROOT = WORDS_PROCESSED_DIR
 
 
 # =====================================

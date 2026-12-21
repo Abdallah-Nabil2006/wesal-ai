@@ -2,7 +2,18 @@
 
 import time
 
+import pytest
+
+import src.audio.tts as tts_module
 from src.audio.tts import ArabicTTS
+
+
+@pytest.fixture(autouse=True)
+def _isolate_offline_tts(monkeypatch):
+    """يعزل الاختبارات عن الشبكة (Edge-TTS) وأجهزة الصوت لتعمل Offline بحتمية كاملة."""
+    monkeypatch.setattr(tts_module, "_EDGE_TTS_AVAILABLE", False)
+    monkeypatch.setattr(tts_module, "_PYGAME_AVAILABLE", False)
+    monkeypatch.setattr(tts_module, "_PYTTSX3_AVAILABLE", False)
 
 
 class _RecordingTTS(ArabicTTS):
