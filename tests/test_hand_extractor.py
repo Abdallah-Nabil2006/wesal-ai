@@ -583,6 +583,7 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
 
     app_mod = importlib.import_module("3_run_app")
     events = []
+    prompt_calls = []
 
     class _FakeExtractor:
         def __enter__(self):
@@ -593,6 +594,7 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
             return False
 
         def extract_normalized(self, frame):
+            events.append("extract_normalized")
             raise RuntimeError("inference failed")
 
     class _FakeCapture:
@@ -605,25 +607,54 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
         def release(self):
             events.append("cap.release")
 
-    monkeypatch.setattr(app_mod.os.path, "exists", lambda p: True)
+    class _FakeTTS:
+        auto_speak = False
+
+        def is_speaking(self):
+            return False
+
+        def stop(self, wait_for_queue=False):
+            events.append("tts.stop")
+
+    class _FakeSTT:
+        is_listening = False
+
+        def stop_listening(self):
+            events.append("stt.stop_listening")
+
+    monkeypatch.setattr(app_mod.os.path, "isfile", lambda p: True)
     monkeypatch.setattr(app_mod.StaticSignClassifier, "load", staticmethod(lambda p: object()))
+    monkeypatch.setattr(app_mod, "_load_words_artifact", lambda p=None: None)
     monkeypatch.setattr(app_mod, "HandExtractor", lambda **kwargs: _FakeExtractor())
+    monkeypatch.setattr(app_mod, "ArabicTTS", lambda *args, **kwargs: _FakeTTS())
+    monkeypatch.setattr(app_mod, "ArabicSTT", lambda *args, **kwargs: _FakeSTT())
+    monkeypatch.setattr(app_mod, "_default_window_size", lambda: (1280, 720))
     monkeypatch.setattr(app_mod.cv2, "VideoCapture", lambda src: _FakeCapture())
     monkeypatch.setattr(app_mod.cv2, "flip", lambda frame, code: frame)
     monkeypatch.setattr(app_mod.cv2, "namedWindow", lambda *args: None)
     monkeypatch.setattr(app_mod.cv2, "resizeWindow", lambda *args: None)
-    monkeypatch.setattr(app_mod.cv2, "createTrackbar", lambda *args: None)
-    monkeypatch.setattr(app_mod.cv2, "getTrackbarPos", lambda *args: 65)
+    monkeypatch.setattr(app_mod.cv2, "setWindowProperty", lambda *args: None)
     monkeypatch.setattr(
         app_mod.cv2,
         "destroyAllWindows",
         lambda: events.append("cv2.destroyAllWindows"),
     )
+    monkeypatch.setattr(
+        "builtins.input",
+        lambda prompt="": prompt_calls.append(prompt) or "n",
+    )
 
-    with pytest.raises(RuntimeError, match="inference failed"):
-        app_mod.run_realtime()
+    app_mod.run_realtime()
 
-    assert events == ["cap.release", "cv2.destroyAllWindows", "extractor.close"]
+    assert len(prompt_calls) == 1
+    assert events == [
+        "extract_normalized",
+        "extractor.close",
+        "stt.stop_listening",
+        "tts.stop",
+        "cap.release",
+        "cv2.destroyAllWindows",
+    ]
     
     
     # ---------------------------------------------------------------------------

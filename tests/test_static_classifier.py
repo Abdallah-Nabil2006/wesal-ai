@@ -39,12 +39,15 @@ def test_augment_landmarks_handles_zero_and_edge_cases():
     assert np.all(np.isfinite(X_aug))
 
 
-@pytest.mark.parametrize("model_type", ["svm", "rf"])
+@pytest.mark.parametrize("model_type", ["svm", "rf", "xgb"])
 def test_static_classifier_pipeline_and_prediction(model_type, tmp_path):
+    if model_type == "xgb":
+        pytest.importorskip("xgboost")
+
     rng = np.random.default_rng(42)
-    # إنشاء بيانات صناعية لـ 3 حروف (60 عينة × 63 ميزة)
-    X = rng.normal(size=(60, 63))
-    y = np.array(["alef"] * 20 + ["baa"] * 20 + ["taa"] * 20)
+    # إنشاء بيانات صناعية صغيرة وسريعة لـ 3 حروف (36 عينة × 63 ميزة)
+    X = rng.normal(size=(36, 63)).astype(np.float32)
+    y = np.array(["alef"] * 12 + ["baa"] * 12 + ["taa"] * 12)
 
     clf = StaticSignClassifier(model_type=model_type, random_state=42)
     clf.train(X, y, copies=1)

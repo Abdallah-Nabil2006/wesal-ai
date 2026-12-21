@@ -21,11 +21,15 @@ from pathlib import Path
 import numpy as np
 from sklearn.model_selection import GroupShuffleSplit
 
-from src.vision.sequence_preprocessor import (
-    DEFAULT_PROCESSED_ROOT,
-    EXPECTED_FEATURE_DIM,
-    TARGET_SEQUENCE_LENGTH,
+from src.config import (
+    WORD_FEATURE_DIM,
+    WORD_SEQ_LEN,
+    WORDS_PROCESSED_DIR,
 )
+
+DEFAULT_PROCESSED_ROOT = WORDS_PROCESSED_DIR
+EXPECTED_FEATURE_DIM = WORD_FEATURE_DIM
+TARGET_SEQUENCE_LENGTH = WORD_SEQ_LEN
 
 
 # =====================================

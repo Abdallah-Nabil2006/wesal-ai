@@ -5,23 +5,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.vision.hand_extractor import WORD_FEATURE_DIM, HandExtractor
+from src.config import WORD_FEATURE_DIM, WORD_TO_ARABIC, WORDS_RAW_DIR
+from src.vision.hand_extractor import HandExtractor
 
-OFFICIAL_WORDS: dict[str, str] = {
-    "salam": "السلام عليكم",
-    "good_morning": "صباح الخير",
-    "good_evening": "مساء الخير",
-    "headache": "صداع",
-    "fever": "سخونية",
-    "pain": "ألم/وجع",
-    "my_name": "اسمي",
-    "ok": "تمام/نعم",
-    "no": "لا",
-    "thank_you": "شكراً",
-    "goodbye": "مع السلامة",
-}
+OFFICIAL_WORDS: dict[str, str] = dict(WORD_TO_ARABIC)
 
-DEFAULT_OUTPUT_ROOT = Path("data") / "words" / "raw"
+DEFAULT_OUTPUT_ROOT = WORDS_RAW_DIR
 DEFAULT_REPS = 10
 MIN_REPS = 8
 MAX_REPS = 10

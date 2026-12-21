@@ -51,10 +51,21 @@ except ImportError:
     _ARABIC_RENDERING_AVAILABLE = False
     _RAQM_AVAILABLE = False
 
+from src.config import (
+    ARABIC_TO_FOLDER,
+    FOLDER_TO_ARABIC,
+    FONT_DIR as _CONFIG_FONT_DIR,
+    HAND_LANDMARKER_PATH as _CONFIG_HAND_LANDMARKER_PATH,
+    LETTERS_MODEL_PATH as _CONFIG_LETTERS_MODEL_PATH,
+    PROJECT_ROOT as _CONFIG_PROJECT_ROOT,
+    WORD_FEATURE_DIM,
+    WORD_SEQ_LEN,
+    WORD_TO_ARABIC,
+    WORDS_MODEL_PATH as _CONFIG_WORDS_MODEL_PATH,
+)
 from src.vision.hand_extractor import HandExtractor
 from src.vision.sequence_preprocessor import (
     MOTION_THRESHOLD as SEQUENCE_MOTION_THRESHOLD,
-    TARGET_SEQUENCE_LENGTH,
     process_sequence,
 )
 from src.models.static_classifier import StaticSignClassifier
@@ -67,49 +78,22 @@ from src.audio.stt import ArabicSTT, STTResult
 # المسارات والثوابت الأساسية
 # ---------------------------------------------------------------------------
 
-MODEL_PATH = os.path.join("saved_models", "letters_model.pkl")
-WORDS_MODEL_PATH = os.path.join("saved_models", "words_model.pkl")
-HAND_LANDMARKER_PATH = os.path.join("saved_models", "hand_landmarker.task")
+LETTERS_MODEL_PATH = str(_CONFIG_LETTERS_MODEL_PATH)
+MODEL_PATH = LETTERS_MODEL_PATH
+WORDS_MODEL_PATH = str(_CONFIG_WORDS_MODEL_PATH)
+HAND_LANDMARKER_PATH = str(_CONFIG_HAND_LANDMARKER_PATH)
 TRAIN_COMMAND = "python 2_train_model.py"
-TRAIN_WORDS_COMMAND = "python 5_train_words.py"
 
 # نموذج الكلمات اتدرب على 30 إطار لكل إشارة بعد قصّ الصمت وإعادة التوزيع،
 # وعلى 65 قيمة لكل إطار: 63 لشكل اليد بعد التطبيع + إحداثيات الرسغ في الصورة.
-WORD_SEQ_LEN = TARGET_SEQUENCE_LENGTH
-WORD_FEATURE_DIM = 65
 WORD_WINDOW_SECONDS = 3.0   # مدة الإشارة الواحدة اللي اتدرب عليها الموديل
 WORD_WINDOW_FRAMES = 90     # احتياطي لو لسه مقدرناش نقيس معدل إطارات الكاميرا
 WORD_MIN_FRAMES = 12        # أقل عدد إطارات قبل ما نحاول نتنبأ
 WORD_PAUSE_FRAMES = 10      # توقف قصير بعد الحركة يعني إن الإشارة خلصت
 WORD_COOLDOWN_FRAMES = 15   # فاصل بعد كل كلمة عشان ما تتكررش مرتين
 WORD_MOTION_THRESHOLD = SEQUENCE_MOTION_THRESHOLD
-WORD_SPEAK_COOLDOWN_S = 2.0
 WORD_CONFIDENCE_THRESHOLD = 0.35
 
-FOLDER_TO_ARABIC = {
-    "alef": "ا", "baa": "ب", "taa": "ت", "thaa": "ث", "jeem": "ج",
-    "haa": "ح", "khaa": "خ", "dal": "د", "thal": "ذ", "raa": "ر",
-    "zay": "ز", "seen": "س", "sheen": "ش", "sad": "ص", "dad": "ض",
-    "tah": "ط", "zah": "ظ", "ain": "ع", "ghain": "غ", "faa": "ف",
-    "qaf": "ق", "kaf": "ك", "lam": "ل", "meem": "م", "noon": "ن",
-    "heh": "ه", "waw": "و", "yaa": "ي",
-}
-
-WORD_TO_ARABIC = {
-    "fever": "حمى",
-    "good_evening": "مساء الخير",
-    "good_morning": "صباح الخير",
-    "goodbye": "مع السلامة",
-    "headache": "صداع",
-    "my_name": "اسمي",
-    "no": "لا",
-    "ok": "نعم",
-    "pain": "ألم",
-    "salam": "السلام عليكم",
-    "thank_you": "شكراً",
-}
-
-ARABIC_TO_FOLDER = {v: k for k, v in FOLDER_TO_ARABIC.items()}
 WINDOW_NAME = "Wesal AI | Live Sign Language"
 
 # المفاتيح ووظائفها كما تُعرض على الشاشة (بلغة واضحة)
@@ -126,8 +110,8 @@ CONTROL_LEGEND = (
 )
 
 # مسار المشروع والخط العربي المرفق معه (لا يعتمد على خطوط الويندوز)
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
-FONT_DIR = os.path.join(PROJECT_ROOT, "assets", "fonts")
+PROJECT_ROOT = str(_CONFIG_PROJECT_ROOT)
+FONT_DIR = str(_CONFIG_FONT_DIR)
 ARABIC_FONT_FILES = ("IBMPlexSansArabic-Regular.ttf", "IBMPlexSansArabic-Bold.ttf")
 
 # ألوان الواجهة (BGR) — هادئة، وكل النصوص على لوحات غامقة لتظل مقروءة فوق أي خلفية
@@ -1520,9 +1504,6 @@ def _fit_camera_to_pane(
     if frame_width <= 0 or frame_height <= 0 or pane_width <= 0 or pane_height <= 0:
         return frame
 
-    frame_aspect = frame_width / frame_height
-    pane_aspect = pane_width / pane_height
-
     # نسبة القصّ لو غطّت الصورة المنطقة بالكامل، في البعدين
     scale = max(pane_width / frame_width, pane_height / frame_height)
     crop_x = max(0.0, 1.0 - pane_width / (frame_width * scale))
@@ -1659,12 +1640,10 @@ def run_realtime(
 
                 last_printed_text = ""
                 last_logged_label = ""
-                last_spoken_sentence = ""
                 spoken_word_count = 0
                 started = False
                 # العرض يبدأ بملء الشاشة، فالمفتاح F هو الذي يرجع لنافذة عادية
                 fullscreen = True
-                prev_text = ""
                 last_printed_stt_status = ""
                 failed_reads = 0
                 fps_window_start = time.monotonic()
@@ -1747,7 +1726,6 @@ def run_realtime(
                         current_text = dedup.get_text()
                         state.set_sign_text(current_text)
 
-                        prev_text = current_text
                         english_seq = " ".join(
                             ARABIC_TO_FOLDER.get(ch, ch) for ch in current_text
                         )
@@ -1843,8 +1821,6 @@ def run_realtime(
                         dedup.clear()
                         word_tracker.reset()
                         last_printed_text = ""
-                        prev_text = ""
-                        last_spoken_sentence = ""
                         spoken_word_count = 0
                         state.set_sign_text("")
                         print("\rتم مسح النص بالكامل!             ", end="", flush=True)
