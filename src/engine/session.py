@@ -15,7 +15,7 @@ from sklearn.ensemble import ExtraTreesClassifier
 
 from src.audio.stt import ArabicSTT, STTResult
 from src.audio.tts import ArabicTTS
-from src.config import ARABIC_TO_FOLDER, FOLDER_TO_ARABIC
+from src.config import ARABIC_TO_FOLDER, FOLDER_TO_ARABIC, IDLE_LABELS
 from src.engine.readiness import LETTERS_MODEL_PATH, WORDS_MODEL_PATH
 from src.engine.state import AppState, FrameSnapshot
 from src.engine.word_tracker import WordWindowTracker, _build_word_frame_features
@@ -239,10 +239,15 @@ class WesalEngine:
                         word_feat, self.words_estimator
                     )
                 )
+                # idle / no_sign: مفيش إشارة، فمفيش نص ولا نطق
+                if label in IDLE_LABELS:
+                    label, arabic_word, triggered = "", "", False
                 pred_label = label
                 conf = word_conf
                 if word_feat is None:
                     hand_status = "NO HAND"
+                elif getattr(self.word_tracker, "status_note", "") == "IDLE":
+                    hand_status = "IDLE"
                 elif label:
                     hand_status = "HAND DETECTED"
                 else:
@@ -337,7 +342,8 @@ class WesalEngine:
 
         الأوامر المدعومة:
           ``toggle_mode``, ``clear``, ``add_space``, ``backspace``,
-          ``toggle_tts``, ``toggle_stt``, ``speak_current``.
+          ``toggle_tts``, ``toggle_stt``, ``toggle_spell_corrector``,
+          ``speak_current``.
         """
         if action == "toggle_mode":
             next_mode = "words" if self.state.get_mode() == "letters" else "letters"
@@ -385,6 +391,13 @@ class WesalEngine:
                 return False
             self.stt.set_cloud_consent(True)
             return bool(self.stt.start_listening())
+
+        if action == "toggle_spell_corrector":
+            if self.spell_corrector is None:
+                self.spell_corrector = ArabicSpellCorrector()
+            else:
+                self.spell_corrector = None
+            return self.spell_corrector is not None
 
         if action == "speak_current":
             sign_sentence = self.state.get_sign_text().strip()

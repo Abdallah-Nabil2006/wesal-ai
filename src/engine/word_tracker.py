@@ -19,6 +19,7 @@ except ImportError:
     joblib = None
 
 from src.config import (
+    IDLE_LABELS,
     WORD_FEATURE_DIM,
     WORD_SEQ_LEN,
     WORD_TO_ARABIC,
@@ -260,6 +261,14 @@ class WordWindowTracker:
             )
         else:
             label = str(estimator.predict(batch)[0])
+
+        # فئة idle / no_sign معناها إن مفيش إشارة: نكتم الإخراج بدل ما نطلع كلمة
+        if label in IDLE_LABELS:
+            self.last_word_label = ""
+            self.last_word_arabic = ""
+            self.last_confidence = confidence
+            self.status_note = "IDLE"
+            return "", "", confidence, False
 
         arabic_word = WORD_TO_ARABIC.get(label, label)
         self.last_word_label = label

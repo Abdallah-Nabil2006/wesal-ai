@@ -21,7 +21,7 @@ python -m pip install -r requirements.txt
 python 3_run_app.py
 ```
 
-`requirements.txt` يكفي للتشغيل والاختبارات. تجارب المقارنة في `experiments/` لها ملفها المنفصل `requirements-experiments.txt` (يضيف `aeon`)، وهي غير مطلوبة للتطبيق.
+`requirements.txt` يكفي للتشغيل، أما الاختبارات فتحتاج `pytest` معاه (الأمر في قسم الاختبارات). تجارب المقارنة في `experiments/` لها ملفها المنفصل `requirements-experiments.txt` (يضيف `aeon`)، وواجهة Gradio لها `requirements-ui.txt`، وكلاهما غير مطلوب للتطبيق.
 
 ملفات التشغيل موجودة في `saved_models/`: نموذج MediaPipe (`hand_landmarker.task`) ونموذجا الحروف والكلمات (`letters_model.pkl` و`words_model.pkl`). لا تحتاج إلى إعادة التدريب للتجربة. إذا تعذّر تثبيت `PyAudio` على Linux، ثبّت ترويسات PortAudio الخاصة بتوزيعتك. لعرض شكل الواجهة بدون كاميرا: `python 3_run_app.py --preview ui_preview.png`.
 
@@ -33,6 +33,28 @@ python 3_run_app.py
 | `R` | نطق نص الإشارة الحالي كاملاً. |
 | `Backspace` / `C` | حذف آخر حرف في وضع الحروف / مسح النص. |
 | `F` / `Q` أو `X` | تبديل ملء الشاشة / الخروج. |
+
+## Gradio UI | واجهة Gradio
+
+واجهة بديلة اختيارية فوق `WesalEngine` (من غير تكرار لمنطق الذكاء الاصطناعي)، تستخدم بث كاميرا وأزرار تحكم:
+
+```bash
+python -m pip install -r requirements-ui.txt
+python 3_run_app.py --ui gradio
+```
+
+`--ui opencv` يفضل الافتراضي. استيراد `gradio` داخل الواجهة كسول، فالاختبارات والتشغيل العادي شغالين من غيره، ولو شغّلت `--ui gradio` بدون الحزمة بتظهر رسالة تقول إزاي تثبتها.
+
+## Training options | خيارات التدريب
+
+```bash
+python 5_train_words.py --augment 2                      # نسخ زمنية صناعية للتدريب
+python 5_train_words.py --calibrate                      # CalibratedClassifierCV
+python 5_train_words.py --soft-voting                    # ExtraTrees + LogisticRegression
+python 2_train_model.py --l2-normalize --palm-orientation --models rf,xgb
+```
+
+الافتراضي في المسارين زي ما هو، فالنماذج المحفوظة وقواميس الـ 11 كلمة ما اتغيروش. `--palm-orientation` بيضيف 9 ميزات لاتجاه الكف (102 بدل 93)، و`--l2-normalize` يعيد تطبيع عينات الحروف بنفس قاعدة `HandExtractor`. لو نموذج الكلمات فيه فئة `idle` أو `no_sign` وتوقعها، المحرك بيكتم النص والصوت بدل ما يعرضها.
 
 ## How it works | من الكاميرا إلى الصوت
 
@@ -60,7 +82,7 @@ python 3_run_app.py
 | --- | --- |
 | `src/vision/` | استخراج نقاط اليد وتطبيعها ومعالجة التسلسل الزمني. |
 | `src/engine/` | تحميل النماذج، إدارة الجلسة والنص، وتتبع إشارات الكلمات. |
-| `src/ui/` | حلقة OpenCV وعرض النص العربي والواجهة. |
+| `src/ui/` | حلقة OpenCV وعرض النص العربي، وواجهة Gradio الاختيارية (`gradio_app.py`). |
 | `src/models/` و`saved_models/` | كود النماذج، وملفاتها الجاهزة وملخصات التدريب. |
 | `src/audio/` | النطق بالعربية وتحويل الكلام إلى نص. |
 | `src/nlp/` | تثبيت الحروف وإزالة التكرار، والمصحح الإملائي `ArabicSpellCorrector` (اختياري عبر `enable_spell_corrector`)، ونموذج السياق غير متصل بالتشغيل الحي. |
@@ -107,4 +129,4 @@ python -m pip install pytest
 pytest -p no:cacheprovider -q
 ```
 
-اختبارات المرحلة الثالثة في [`tests/test_stage3_accuracy.py`](tests/test_stage3_accuracy.py) تغطي تغيّر الـ FPS، تفريغ النافذة، فارق الثقة، وشاشة البداية والتحكم في الواجهة. اختبارات المرحلة الرابعة في [`tests/test_stage4_audio_nlp.py`](tests/test_stage4_audio_nlp.py) تغطي إلغاء النطق عند وصول كلمة أحدث، والـ Circuit Breaker عند فشل الشبكة، وإغلاق محرك الأوفلاين، والتبديل السريع للميكروفون، وحدّ حجم طابور النتائج، وتصحيح الكلمة عند المسافة. اختبارات المرحلة الخامسة في [`tests/test_stage5_quality_gate_and_eval.py`](tests/test_stage5_quality_gate_and_eval.py) تغطي فحوصات الجودة، ثبات DTW أمام السرعة ومكان اليد، معايرة العتبات، وحساب مقاييس البث المستمر. اختبارات الكاميرا والنافذة والصوت تستخدم بدائل اختبارية، فلا تستبدل تجربة التطبيق على جهاز فعلي.
+اختبارات المرحلة الثالثة في [`tests/test_stage3_accuracy.py`](tests/test_stage3_accuracy.py) تغطي تغيّر الـ FPS، تفريغ النافذة، فارق الثقة، وشاشة البداية والتحكم في الواجهة. اختبارات المرحلة الرابعة في [`tests/test_stage4_audio_nlp.py`](tests/test_stage4_audio_nlp.py) تغطي إلغاء النطق عند وصول كلمة أحدث، والـ Circuit Breaker عند فشل الشبكة، وإغلاق محرك الأوفلاين، والتبديل السريع للميكروفون، وحدّ حجم طابور النتائج، وتصحيح الكلمة عند المسافة. اختبارات المرحلة الخامسة في [`tests/test_stage5_quality_gate_and_eval.py`](tests/test_stage5_quality_gate_and_eval.py) تغطي فحوصات الجودة، ثبات DTW أمام السرعة ومكان اليد، معايرة العتبات، وحساب مقاييس البث المستمر. اختبارات المرحلة السادسة في [`tests/test_stage6_models_and_gradio.py`](tests/test_stage6_models_and_gradio.py) تغطي كبت `idle` / `no_sign`، وزيادة بيانات الكلمات، وميزات اتجاه الكف، وواجهة Gradio بدون حزمة gradio. اختبارات الكاميرا والنافذة والصوت تستخدم بدائل اختبارية، فلا تستبدل تجربة التطبيق على جهاز فعلي.

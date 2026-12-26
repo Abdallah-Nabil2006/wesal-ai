@@ -1,9 +1,12 @@
 from collections import defaultdict
 from datetime import datetime
+import argparse
 import json
 from pathlib import Path
 import re
+import sys
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold, train_test_split
@@ -27,6 +30,28 @@ def get_subject_id(filepath: Path) -> str:
     return re.sub(r"[\s_\-]*\d+$", "", stem).strip() or stem
 
 
+def normalize_landmarks_l2(X: np.ndarray) -> np.ndarray:
+    """Re-normalize 63-value rows exactly like ``HandExtractor.normalize_landmarks``.
+
+    Center every hand on the wrist, then divide by the largest distance from it.
+    """
+    arr = np.asarray(X, dtype=np.float32).reshape(-1, 21, 3).copy()
+    arr -= arr[:, 0:1, :]
+    scales = np.max(np.linalg.norm(arr, axis=2), axis=1, keepdims=True)
+    scales = np.where(np.isfinite(scales) & (scales > 1e-6), scales, 1.0)
+    return (arr / scales[:, :, None]).reshape(-1, 63).astype(np.float32)
+
+
+def saved_model_info(model_path: Path | str, comparison: dict) -> tuple[str, float]:
+    """Read the saved file back so the summary names the model that is really in it."""
+    pipeline = joblib.load(model_path)
+    classifier = getattr(pipeline, "named_steps", {}).get("classifier", pipeline)
+    names = {"RandomForestClassifier": "RF", "_EncodedXGBClassifier": "XGB"}
+    name = names.get(type(classifier).__name__, type(classifier).__name__.upper())
+    accuracy = comparison.get(name.lower(), {}).get("accuracy")
+    return name, accuracy
+
+
 def clean_dataframe(df: pd.DataFrame) -> tuple[np.ndarray, int]:
     """Validate 63 features, trim edge frames, and drop NaN/zero/unnormalized rows."""
     if df.empty or df.shape[1] != EXPECTED_FEATURES:
@@ -48,7 +73,9 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[np.ndarray, int]:
 
 
 def load_dataset(
-    data_dir: Path | str = DATA_DIR, validate: bool = True
+    data_dir: Path | str = DATA_DIR,
+    validate: bool = True,
+    l2_normalize: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     data_dir = Path(data_dir)
     if validate:
@@ -83,6 +110,8 @@ def load_dataset(
             if len(merged) > MAX_PER_SUBJECT:
                 idx = np.linspace(0, len(merged) - 1, MAX_PER_SUBJECT, dtype=int)
                 merged = merged[idx]
+            if l2_normalize:
+                merged = normalize_landmarks_l2(merged)
 
             X_list.append(merged)
             y_list.extend([letter] * len(merged))
@@ -132,9 +161,13 @@ def run_training_pipeline(
     random_state: int = 42,
     aug_copies: int = 1,
     validate: bool = True,
+    l2_normalize: bool = False,
+    include_palm_orientation: bool = False,
 ) -> dict:
     """Run leak-free training, per-class evaluation, and save reproducible summary."""
-    X, y, groups = load_dataset(data_dir=data_dir, validate=validate)
+    X, y, groups = load_dataset(
+        data_dir=data_dir, validate=validate, l2_normalize=l2_normalize
+    )
     unique_classes = sorted(set(y))
     if len(unique_classes) < 2:
         raise ValueError("Need at least 2 letters to train.")
@@ -149,6 +182,7 @@ def run_training_pipeline(
         model_types=model_types,
         copies=aug_copies,
         random_state=random_state,
+        include_palm_orientation=include_palm_orientation,
     )
 
     model_path = Path(model_path)
@@ -156,7 +190,16 @@ def run_training_pipeline(
     model_path.parent.mkdir(parents=True, exist_ok=True)
     best_model.save(str(model_path))
 
-    best_key = comparison_report["best_model"].lower()
+    # الملخص يوصف الملف المحفوظ فعلاً، مش الفائز قبل الحفظ بس
+    saved_model, saved_accuracy = saved_model_info(model_path, comparison_report["models"])
+    best_key = saved_model.lower()
+    if saved_accuracy is None:
+        saved_accuracy = comparison_report["best_accuracy"]
+    feature_count = 93 + (9 if include_palm_orientation else 0)
+    feature_note = "63 raw + 15 joint angles + 15 distances"
+    if include_palm_orientation:
+        feature_note += " + 9 palm orientation"
+
     summary_data = {
         "timestamp": datetime.now().isoformat(),
         "reproducibility": {
@@ -165,8 +208,10 @@ def run_training_pipeline(
             "edge_trim": EDGE_TRIM,
             "max_per_subject": MAX_PER_SUBJECT,
             "min_per_letter": MIN_PER_LETTER,
-            "feature_engineering": "93 (63 raw + 15 joint angles + 15 distances)",
+            "feature_engineering": f"{feature_count} ({feature_note})",
             "model_types": list(model_types),
+            "l2_normalize": l2_normalize,
+            "include_palm_orientation": include_palm_orientation,
         },
         "dataset_split": {
             "total_samples": int(len(X)),
@@ -175,21 +220,57 @@ def run_training_pipeline(
             "num_classes": len(unique_classes),
             "classes": [str(c) for c in unique_classes],
         },
-        "best_model": comparison_report["best_model"],
-        "best_accuracy": comparison_report["best_accuracy"],
+        "best_model": saved_model,
+        "best_accuracy": saved_accuracy,
         "comparison_accuracy": comparison_report["models"],
-        "per_class_metrics": comparison_report["models"][best_key]["per_class_metrics"],
+        "per_class_metrics": comparison_report["models"].get(
+            best_key, comparison_report["models"][comparison_report["best_model"].lower()]
+        )["per_class_metrics"],
         "model_file": str(model_path),
     }
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(summary_data, f, ensure_ascii=False, indent=2)
 
     print(
-        f"[SAVED] Best model ({comparison_report['best_model']}) | "
-        f"Accuracy: {comparison_report['best_accuracy'] * 100:.2f}% -> {model_path}"
+        f"[SAVED] Best model ({saved_model}) | "
+        f"Accuracy: {saved_accuracy * 100:.2f}% -> {model_path}"
     )
     print(f"[SAVED] Training summary -> {summary_path}")
     return summary_data
 
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="تدريب نموذج الحروف (RF / XGBoost).")
+    parser.add_argument("--data-dir", default=str(DATA_DIR))
+    parser.add_argument("--model-path", default=str(MODEL_PATH))
+    parser.add_argument("--summary-path", default=str(SUMMARY_PATH))
+    parser.add_argument("--models", default="rf,xgb", help="rf,xgb أو rf فقط")
+    parser.add_argument("--aug-copies", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--l2-normalize",
+        action="store_true",
+        help="إعادة تطبيع عينات الحروف بنفس قاعدة HandExtractor",
+    )
+    parser.add_argument(
+        "--palm-orientation",
+        action="store_true",
+        help="إضافة 9 ميزات لاتجاه الكف (102 ميزة بدل 93)",
+    )
+    parser.add_argument("--skip-validation", action="store_true")
+    return parser
+
+
 if __name__ == "__main__":
-    run_training_pipeline()
+    args = build_arg_parser().parse_args(sys.argv[1:])
+    run_training_pipeline(
+        data_dir=args.data_dir,
+        model_path=args.model_path,
+        summary_path=args.summary_path,
+        model_types=tuple(m.strip() for m in args.models.split(",") if m.strip()),
+        random_state=args.seed,
+        aug_copies=args.aug_copies,
+        validate=not args.skip_validation,
+        l2_normalize=args.l2_normalize,
+        include_palm_orientation=args.palm_orientation,
+    )
