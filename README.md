@@ -1,189 +1,80 @@
-﻿# 🤝 Wesal AI (وصال)
-## A Real-Time Bidirectional Egyptian Sign Language Translation System
+# Wesal AI | وصال
 
----
+**وصال** مشروع لتسهيل الحوار بين مستخدم لغة الإشارة المصرية والشخص اللي قدامه. الكاميرا تحوّل الإشارات المدعومة إلى نص عربي قابل للنطق، والميكروفون يحوّل كلام الطرف الآخر إلى نص ظاهر على الشاشة. المشروع يدعم تهجئة الحروف ومجموعة محددة من الكلمات والعبارات، وليس مترجماً للغة الإشارة الحرة.
 
-## 🎯 Project Overview
+[GitHub: Abdallah-Nabil2006/wesal-ai](https://github.com/Abdallah-Nabil2006/wesal-ai)
 
-يهدف **Wesal AI** إلى كسر حاجز التواصل بين الصم وضعاف السمع والمتكلمين، من خلال ترجمة لغة الإشارة المصرية (Egyptian Sign Language - ESL) إلى نص وصوت مقروء ومسموع، والعكس.
+## Quick start | التشغيل
 
-يعتمد المشروع على بنية برمجية معيارية (Modular Architecture) تجمع بين:
-
-- **Computer Vision**
-- **Classical Machine Learning / Deep Learning**
-- **Natural Language Processing (NLP)**
-- **Audio Processing**
-
-## 🚀 Project Roadmap
-
-### 1. المرحلة الأولى: وضع الحروف (Fingerspelling Mode) — الأولوية الحالية
-
-- التعرف على الحروف الأبجدية الثابتة من الكاميرا لتكوين أي كلمة أو اسم.
-- تعتمد على:
-  - **MediaPipe Hands:** استخراج 21 نقطة لليد (21 Landmarks = 63 Coordinates).
-  - **Classical ML:** استخدام SVM وRandom Forest للتصنيف.
-  - **NLP:** تجميع الحروف وتصحيحها إملائياً وسياقياً.
-
-### 2. المرحلة الثانية: الاختصارات السريعة (Dynamic Phrases)
-
-- التعرف على أكثر من 30 كلمة وجملة شائعة، مثل: *شكراً، آسف، تمام، عاوز، تعبان...*
-- استخدام متسلسلة زمنية تتكون من 30 Frame لكل إشارة.
-- استخدام **PyTorch (LSTM / GRU)** لتدريب نماذج التعرف على الإشارات المتحركة.
-
-### 3. المرحلة الثالثة: التواصل ثنائي الاتجاه (Bidirectional Audio)
-
-- تحويل الجمل الناتجة من لغة الإشارة إلى صوت عربي واضح باستخدام **Text-to-Speech (TTS)**.
-- تحويل كلام الشخص المتحدث إلى نص مقروء على الشاشة باستخدام **Speech-to-Text (STT)**.
-
----
-
-## 🏗️ Project Architecture
-
-```text
-wesal-ai/
-│
-├── data/
-│   ├── raw/                       # Raw videos (excluded from GitHub)
-│   └── processed/                 # Extracted features (.csv and .npy)
-│
-├── src/
-│   ├── vision/
-│   │   └── hand_extractor.py      # Extract and normalize 21 hand landmarks
-│   │
-│   ├── models/
-│   │   ├── static_classifier.py  # Train and compare SVM / Random Forest
-│   │   └── dynamic_lstm.py       # Train dynamic gesture model using PyTorch LSTM
-│   │
-│   ├── nlp/
-│   │   ├── deduplicator.py        # Remove repeated characters and detect word boundaries
-│   │   ├── spell_corrector.py     # Correct spelling using dictionaries and Edit Distance
-│   │   └── context_model.py       # Select contextually appropriate words using N-gram models
-│   │
-│   └── audio/
-│       ├── tts.py                 # Convert Arabic text into speech
-│       └── stt.py                 # Convert speech into readable text
-│
-├── saved_models/                  # Trained models (.pkl and .pth)
-│
-├── tests/
-│   └── test_nlp.py                # NLP and text-processing tests
-│
-├── 1_extract_data.py              # Step 1: Extract hand landmarks from raw videos
-├── 2_train_model.py               # Step 2: Train and save the classification models
-├── 3_run_app.py                   # Step 3: Run the real-time application
-│
-├── requirements.txt               # Project dependencies
-└── .gitignore                     # Ignore raw videos and temporary files
-```
-
----
-
-## 👥 Team Workflow
-
-### 1. 📸 Data Collection Guidelines
-
-لضمان أن يتعلم الموديل بصورة صحيحة ويعمل مع أشخاص مختلفين، سيتم جمع البيانات من خلال تصوير فيديوهات قصيرة بالموبايل وإرسالها على جروب الفريق عبر Telegram كملفات (File) أو من خلال Google Drive.
-
-#### 🎥 Recording Requirements
-
-- **Duration:** فيديو مدته 5 ثوانٍ لكل حرف.
-- **Initial Dataset:** نبدأ بأول خمسة حروف: **أ، ب، ت، ث، ج**.
-
-#### ✋ Hand Movement
-
-- تثبيت شكل الحرف باليد.
-- تحريك اليد حركة خفيفة جداً يميناً ويساراً.
-- تغيير بسيط في المسافة (قرباً وبعداً).
-- الهدف هو أن يتعلم الموديل التعرف على الحرف من زوايا ومسافات مختلفة.
-
-#### 💡 Camera and Lighting
-
-- التأكد من وضوح إضاءة الغرفة.
-- ظهور اليد بالكامل بوضوح.
-- وضع اليد في منتصف الكادر قدر الإمكان.
-
-#### 🏷️ Video Naming Convention
-
-يجب تسمية كل فيديو باستخدام اسم الشخص واسم الحرف.
-
-Examples:
-
-```text
-mohamed_alef.mp4
-ali_baa.mp4
-```
-
-وذلك للمساعدة في منع تداخل البيانات بين مجموعات التدريب والاختبار (Training / Testing Data Leakage).
-
-> ⚠️ **Important:** لا ترفع أي ملفات فيديو (.mp4) على GitHub. توضع الفيديوهات محلياً داخل `data/raw/`، ثم يقوم السكريبت بتحويلها إلى ملفات CSV وNPY خفيفة تحتوي على الإحداثيات المستخرجة، وهي الملفات التي يتم رفعها إلى المستودع.
-
----
-
-## ⚙️ Quick Setup
-
-### 1. Clone the Repository
+استخدم Python 3.12 وبيئة افتراضية. تحتاج تشغيل الواجهة إلى كاميرا وبيئة سطح مكتب تدعم نوافذ OpenCV. الميكروفون مطلوب فقط لتحويل الكلام إلى نص.
 
 ```bash
 git clone https://github.com/Abdallah-Nabil2006/wesal-ai.git
 cd wesal-ai
+python -m venv .venv
 ```
 
-### 2. Create a Virtual Environment
+فعّل البيئة بـ `.venv\Scripts\Activate.ps1` على Windows PowerShell، أو `source .venv/bin/activate` على Linux/macOS. ثم شغّل من جذر المشروع:
 
 ```bash
-python -m venv venv
-```
-
-**Activate on Windows (PowerShell):**
-
-```powershell
-venv\Scripts\activate
-```
-
-### 3. Install Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Execution Pipeline
-
-**Step 1: Extract Data**
-
-ضع الفيديوهات داخل `data/raw/` ثم شغّل:
-
-```bash
-python 1_extract_data.py
-```
-
-**Step 2: Train the Model**
-
-```bash
-python 2_train_model.py
-```
-
-**Step 3: Run the Real-Time Application**
-
-```bash
+python -m pip install -r requirements.txt
 python 3_run_app.py
 ```
 
-النافذة قابلة لتغيير الحجم وتحافظ على نسبة أبعاد الكاميرا عبر إطار Letterboxing.
-تتعرض الواجهة حالة اليد، والتوقع، ودرجة الثقة، والنص العربي المتراكم.
-إذا لم تكن حزم عرض العربية متاحة، يظهر النص كأسماء حروف إنجليزية كبديل؛
-بينما يظل النص العربي متاحاً في الطرفية والصوت. أثناء التشغيل: `Q` للخروج، `C` للمسح، `Space` لإضافة مسافة،
-`Backspace` للحذف، و`T` و`S` و`R` للتحكم بالصوت والاستماع.
+ملفات التشغيل موجودة في `saved_models/`: نموذج MediaPipe (`hand_landmarker.task`) ونموذجا الحروف والكلمات (`letters_model.pkl` و`words_model.pkl`). لا تحتاج إلى إعادة التدريب للتجربة. إذا تعذّر تثبيت `PyAudio` على Linux، ثبّت ترويسات PortAudio الخاصة بتوزيعتك. لعرض شكل الواجهة بدون كاميرا: `python 3_run_app.py --preview ui_preview.png`.
 
----
+| المفتاح | الوظيفة |
+| --- | --- |
+| `Space` | يبدأ الجلسة من شاشة البداية، ثم يضيف مسافة في وضع الحروف. |
+| `M` | التبديل بين وضع الحروف ووضع الكلمات. |
+| `T` / `S` | تشغيل أو إيقاف النطق التلقائي / الاستماع بالميكروفون. |
+| `R` | نطق نص الإشارة الحالي كاملاً. |
+| `Backspace` / `C` | حذف آخر حرف في وضع الحروف / مسح النص. |
+| `F` / `Q` أو `X` | تبديل ملء الشاشة / الخروج. |
 
-## 🎯 Project Goal
+## How it works | من الكاميرا إلى الصوت
 
-**Wesal AI** هو نظام ذكي لترجمة لغة الإشارة المصرية، يبدأ بالتعرف على الحروف الثابتة، ثم يتوسع إلى الإشارات المتحركة، وصولاً إلى توفير تجربة تواصل ثنائية الاتجاه تعتمد على الصوت والنص.
+1. يقرأ OpenCV إطارات الكاميرا. بعد بدء الجلسة تستخرج MediaPipe إحداثيات 21 نقطة من يد واحدة وتُطبّع الإحداثيات قبل التصنيف.
+2. **الحروف:** يحوّل النموذج شكل اليد الثابت إلى حرف. ينتظر المحرّك استقرار التوقع ويمنع التكرار غير المقصود، ثم يضيف الحرف إلى النص. اكتمال الكلمة بمسافة قد يشغّل نطقها تلقائياً.
+3. **الكلمات:** يضيف المحرّك موضع الرسغ إلى ميزات كل إطار. يجمع الحركة ويقصّ السكون ثم يعيد أخذ العينات إلى 30 إطاراً، بنفس المعالجة المستخدمة في التدريب. يرفض التوقع إذا كانت ثقته منخفضة أو قريبة من ثاني أعلى توقع. عند القبول يعرض العبارة المطابقة ويمكنه نطقها تلقائياً.
+4. تُعرض نتيجة الإشارة بالعربية في الواجهة. يمكن قراءة النص الحالي كاملاً بـ `R`. المسار العكسي مستقل: يبدأ الاستماع بـ `S` ويعرض الكلام المُفرّغ في بطاقة منفصلة. الاستماع في هذا الوضع يرسل الصوت إلى Google للتعرّف عليه.
 
-يعتمد المشروع على تقسيم المهام إلى وحدات مستقلة (Modular Components)، مما يسهل تطوير كل جزء واختباره ودمجه مع بقية أجزاء النظام.
+## Models and evaluation | النماذج والدقة
 
-**Our Mission:** بناء نظام عملي قابل للتطوير يساعد على جعل التواصل أكثر سهولة بين مجتمع الصم وضعاف السمع وبقية أفراد المجتمع.
+| الوضع | النموذج والبيانات | الدقة المتحقّق منها |
+| --- | --- | --- |
+| الحروف | `letters_model.pkl` يحتوي على XGBoost ويصنّف 28 حرفاً. بيانات الحروف إطارات مُعلّمة من أشكال يد ثابتة؛ تُحوَّل 63 قيمة مُطبّعة إلى 93 ميزة بإضافة زوايا المفاصل والمسافات. تفاصيل مصادر البيانات في [دليل بيانات الحروف](data/letters/README.md). | ملخص التدريب المحفوظ يسجّل **79.89%** لـ **Random Forest** على 13,103 إطار اختبار. هذا ليس قياساً للنموذج XGBoost المرفق؛ لا يوجد رقم دقة موثّق له في الملخص. |
+| الكلمات | `words_model.pkl` يحتوي على ExtraTrees بـ 400 شجرة. تدرب على 794 مقطعاً عبر 11 فئة. كل مقطع 30 إطاراً، وكل إطار 65 قيمة (63 لشكل اليد و2 لموضع الرسغ)، ثم تُحسب 845 ميزة زمنية. | **84.78%** على 230 مقطع اختبار من شخصين لم تدخل تسجيلاتهما في التدريب. |
 
----
+المصادر: [ملخص الحروف](saved_models/letters_model_summary.json) و[ملخص الكلمات](saved_models/words_model_summary.json). الأرقام من تقييم النماذج على البيانات، وليست دقة التطبيق المباشر بالكاميرا.
 
-**Wesal AI — Communication Without Barriers.** 🤝
+## Repository layout | هيكل المشروع
+
+| المسار | المحتوى |
+| --- | --- |
+| `src/vision/` | استخراج نقاط اليد وتطبيعها ومعالجة التسلسل الزمني. |
+| `src/engine/` | تحميل النماذج، إدارة الجلسة والنص، وتتبع إشارات الكلمات. |
+| `src/ui/` | حلقة OpenCV وعرض النص العربي والواجهة. |
+| `src/models/` و`saved_models/` | كود النماذج، وملفاتها الجاهزة وملخصات التدريب. |
+| `src/audio/` | النطق بالعربية وتحويل الكلام إلى نص. |
+| `src/nlp/` | تثبيت الحروف وإزالة التكرار، مع وحدات إملاء وسياق غير متصلة بالتشغيل الحي بعد. |
+| `data/` و`src/data/` | ميزات الحروف (`data/letters/`) وتسلسلات الكلمات الخام والمعالجة (`data/words/`)، وأدوات التحقق والتقسيم. |
+| `tests/` | اختبارات البيانات والنماذج والمحرك والواجهة والصوت. |
+
+لإعادة التدريب بشكل منفصل عن التشغيل: `1_extract_data.py` يجمع ميزات الحروف و`2_train_model.py` يدرب نموذجها. للكلمات: `4_collect_words.py` يجمع تسجيلات النقاط، و`python -m src.vision.sequence_preprocessor` يعالجها، و`5_train_words.py` يدرب نموذج الكلمات. سكريبتات التدريب تكتب إلى `saved_models/`؛ لا تشغّلها إذا كنت تريد الحفاظ على النماذج المرفقة.
+
+## Known limitations | حدود النسخة الحالية
+
+- يتتبّع التطبيق يداً واحدة، ويدعم 11 فئة فقط في وضع الكلمات. لا يترجم الجمل الإشارية الحرة أو الإشارات التي تحتاج إلى يدين.
+- الإضاءة، وضوح اليد، وتوقيت الحركة تؤثر على التوقع. اختبار الكلمات شمل شخصين فقط، ولم يُقَس زمن الاستجابة الكامل من الكاميرا للصوت في التقييم المحفوظ.
+- تحويل الكلام إلى نص يعتمد على Google والاتصال بالإنترنت. النطق يستخدم Edge TTS عند توفره، والبديل المحلي يعتمد على الأصوات المثبّتة. إذا لم تتوفر حزم عرض العربية، تُظهر الواجهة أسماء الإشارات النصية أو تنبيه عدم توفر العرض.
+- `ArabicSpellCorrector` ونموذج السياق غير مربوطين بالتشغيل الفعلي حالياً.
+
+## Tests | الاختبارات
+
+```bash
+python -m pip install pytest
+pytest -p no:cacheprovider -q
+```
+
+اختبارات المرحلة الثالثة في [`tests/test_stage3_accuracy.py`](tests/test_stage3_accuracy.py) تغطي تغيّر الـ FPS، تفريغ النافذة، فارق الثقة، وشاشة البداية والتحكم في الواجهة. اختبارات الكاميرا والنافذة تستخدم بدائل اختبارية، فلا تستبدل تجربة التطبيق على جهاز فعلي.
