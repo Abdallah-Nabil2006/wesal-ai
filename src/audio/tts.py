@@ -30,7 +30,7 @@ class ArabicTTS:
     """
     Non-blocking Arabic Text-to-Speech engine running on a background worker thread.
     Supports Auto-Speak toggle mode, RAM-only Edge-TTS playback with timeout,
-    and thread-safe offline fallback.
+    and thread-safe offline fallback with a temporary circuit breaker.
     """
 
     def __init__(
@@ -38,17 +38,23 @@ class ArabicTTS:
         voice: str = "ar-EG-SalmaNeural",
         auto_speak: bool = True,
         edge_timeout: float = 5.0,
+        edge_cooldown_seconds: float = 45.0,
     ):
         # Available Egyptian Arabic voices: "ar-EG-SalmaNeural" (Female), "ar-EG-ShakirNeural" (Male)
         self.voice = voice
         self.auto_speak = auto_speak
         self.edge_timeout = edge_timeout
+        # مدة تجاهل Edge-TTS بعد فشل اتصال (Circuit Breaker)
+        self.edge_cooldown_seconds = edge_cooldown_seconds
         self._queue: queue.Queue = queue.Queue()
+        # يحمي المتغيرات المشتركة بين الخيط الرئيسي وخيط العامل
+        self._lock = threading.RLock()
         self._running = True
         self._generation = 0
         self._speaking = False
         self._last_spoken_text = ""
         self._last_spoken_time = 0.0
+        self._edge_cooldown_until = 0.0
         self._mixer_ready = False
 
         if _PYGAME_AVAILABLE:
@@ -65,56 +71,63 @@ class ArabicTTS:
 
     def toggle_auto_speak(self) -> bool:
         """Toggle automatic speech output on or off."""
-        self.auto_speak = not self.auto_speak
-        state = "ON" if self.auto_speak else "OFF"
-        print(f"[Audio] Auto-Speak mode is now: {state}")
-        return self.auto_speak
+        with self._lock:
+            self.auto_speak = not self.auto_speak
+            enabled = self.auto_speak
+        print(f"[Audio] Auto-Speak mode is now: {'ON' if enabled else 'OFF'}")
+        return enabled
 
     def speak(self, text: str, force: bool = False):
         """
         Enqueue Arabic text for non-blocking playback.
         Does not speak if auto_speak is False unless force=True is passed.
         """
-        if not self._running or not text or not text.strip():
-            return
-
-        if not self.auto_speak and not force:
+        if not text or not text.strip():
             return
 
         clean_text = text.strip()
         now = time.time()
 
-        # Prevent duplicate speech of the exact same phrase within 2 seconds
-        if clean_text == self._last_spoken_text and (now - self._last_spoken_time) < 2.0:
-            return
+        with self._lock:
+            if not self._running:
+                return
+            if not self.auto_speak and not force:
+                return
+            # Prevent duplicate speech of the exact same phrase within 2 seconds
+            if clean_text == self._last_spoken_text and (now - self._last_spoken_time) < 2.0:
+                return
+            self._last_spoken_text = clean_text
+            self._last_spoken_time = now
 
-        self._last_spoken_text = clean_text
-        self._last_spoken_time = now
         self._queue.put(clean_text)
 
     def speak_latest(self, text: str, force: bool = False) -> None:
         """ينطق أحدث نص فقط، ويسقط أي نص قديم ما زال منتظرًا أو قيد التشغيل."""
-        if not self._running or not text or not text.strip():
-            return
-
-        if not self.auto_speak and not force:
+        if not text or not text.strip():
             return
 
         clean_text = text.strip()
         now = time.time()
 
-        if (
-            not force
-            and clean_text == self._last_spoken_text
-            and (now - self._last_spoken_time) < 2.0
-        ):
-            return
+        with self._lock:
+            if not self._running:
+                return
+            if not self.auto_speak and not force:
+                return
+            if (
+                not force
+                and clean_text == self._last_spoken_text
+                and (now - self._last_spoken_time) < 2.0
+            ):
+                return
+            self._last_spoken_text = clean_text
+            self._last_spoken_time = now
+            # رقم جديد يلغي أي طلب قديم فورًا
+            self._generation += 1
+            generation = self._generation
 
-        self._last_spoken_text = clean_text
-        self._last_spoken_time = now
-        self._generation += 1
         self._drop_pending()
-        self._queue.put((self._generation, clean_text))
+        self._queue.put((generation, clean_text))
 
     def _drop_pending(self) -> None:
         """يفرّغ قائمة الانتظار من أي نص لم يبدأ بعد."""
@@ -127,7 +140,36 @@ class ArabicTTS:
 
     def is_speaking(self) -> bool:
         """هل هناك نطق جارٍ الآن أو نص منتظر؟"""
-        return self._speaking or not self._queue.empty()
+        with self._lock:
+            speaking = self._speaking
+        return speaking or not self._queue.empty()
+
+    def _is_stale(self, generation: int | None) -> bool:
+        """هل صار هذا الطلب قديماً بعد وصول نص أحدث؟"""
+        if generation is None:
+            return False
+        with self._lock:
+            return generation != self._generation
+
+    def edge_cooldown_active(self) -> bool:
+        """هل ما زال Edge-TTS في فترة التجاهل بعد فشل اتصال؟"""
+        return time.monotonic() < self._edge_cooldown_until
+
+    def _edge_available(self) -> bool:
+        """Circuit Breaker: بعد فشل اتصال نتجاهل Edge-TTS مؤقتًا ونروح للأوفلاين."""
+        return (
+            _EDGE_TTS_AVAILABLE
+            and self._mixer_ready
+            and not self.edge_cooldown_active()
+        )
+
+    def _trip_edge_cooldown(self) -> None:
+        """يفتح فترة تجاهل قصيرة لـ Edge-TTS بدل انتظار مهلة كاملة مع كل كلمة."""
+        self._edge_cooldown_until = time.monotonic() + self.edge_cooldown_seconds
+        print(
+            "[Audio] Edge-TTS غير متاح الآن — التوجيه للأوفلاين لمدة "
+            f"{self.edge_cooldown_seconds:.0f} ثانية."
+        )
 
     def _init_offline_engine(self):
         """Initialize pyttsx3 inside the worker thread and select an Arabic voice if installed."""
@@ -152,6 +194,16 @@ class ArabicTTS:
         except Exception:
             return None
 
+    @staticmethod
+    def _close_offline_engine(offline_engine) -> None:
+        """إغلاق محرك pyttsx3 بأمان عند نهاية الخيط العامل."""
+        if offline_engine is None:
+            return
+        try:
+            offline_engine.stop()
+        except Exception:
+            pass
+
     def _worker_loop(self):
         """Background consumer loop that processes queued text sequentially."""
         loop = asyncio.new_event_loop()
@@ -166,13 +218,14 @@ class ArabicTTS:
                     continue
 
                 generation, text = item if isinstance(item, tuple) else (None, item)
-                if generation is not None and generation != self._generation:
+                if self._is_stale(generation):
                     self._queue.task_done()
                     continue
 
-                self._speaking = True
+                with self._lock:
+                    self._speaking = True
                 try:
-                    if _EDGE_TTS_AVAILABLE and self._mixer_ready:
+                    if self._edge_available():
                         loop.run_until_complete(
                             asyncio.wait_for(
                                 self._speak_edge(text, generation),
@@ -183,11 +236,14 @@ class ArabicTTS:
                         self._speak_fallback(text, offline_engine)
                 except Exception as exc:
                     print(f"[Audio Warning] Edge-TTS failed ({exc}), switching to offline fallback...")
+                    self._trip_edge_cooldown()
                     self._speak_fallback(text, offline_engine)
                 finally:
-                    self._speaking = False
+                    with self._lock:
+                        self._speaking = False
                     self._queue.task_done()
         finally:
+            self._close_offline_engine(offline_engine)
             loop.close()
 
     async def _speak_edge(self, text: str, generation: int | None = None):
@@ -196,6 +252,9 @@ class ArabicTTS:
         audio_bytes = io.BytesIO()
 
         async for chunk in communicate.stream():
+            # نص أحدث وصل أثناء التحميل: اسقط الطلب القديم فورًا
+            if self._is_stale(generation):
+                return
             if chunk["type"] == "audio":
                 audio_bytes.write(chunk["data"])
 
@@ -208,10 +267,10 @@ class ArabicTTS:
 
         try:
             while pygame.mixer.music.get_busy() and self._running:
-                if generation is not None and generation != self._generation:
+                if self._is_stale(generation):
                     pygame.mixer.music.stop()
                     break
-                time.sleep(0.05)
+                await asyncio.sleep(0.05)
         finally:
             if hasattr(pygame.mixer.music, "unload"):
                 try:
@@ -232,13 +291,15 @@ class ArabicTTS:
 
     def stop(self, wait_for_queue: bool = True):
         """Safely terminate the background worker and release audio resources."""
-        if not self._running:
-            return
+        with self._lock:
+            if not self._running:
+                return
 
         if wait_for_queue:
             self._queue.join()
 
-        self._running = False
+        with self._lock:
+            self._running = False
 
         # Stop active playback first so the worker loop exits immediately
         if self._mixer_ready and _PYGAME_AVAILABLE and pygame.mixer.get_init():
