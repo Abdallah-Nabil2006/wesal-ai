@@ -430,9 +430,10 @@ def _draw_speech_card(
             font_size=font_size,
         ) or drew
     if not drew:
+        plain_text = " ".join(lines).encode("ascii", "ignore").decode().strip()
         cv2.putText(
             frame,
-            _fit_overlay_text(" ".join(lines), text_right - text_left, 0.5 * scale, 1),
+            _fit_overlay_text(plain_text or "Arabic text unavailable", text_right - text_left, 0.5 * scale, 1),
             (x1 + px(12), text_top + line_height - px(4)),
             font,
             0.5 * scale,
@@ -553,8 +554,15 @@ def _draw_realtime_overlay(
         if not _draw_arabic_paragraph(
             frame, arabic_text, content_left, sentence_top, content_right, sentence_bottom
         ):
-            put_text(
+            fallback = _fit_overlay_text(
                 f"TEXT (FALLBACK): {text_sequence or '--'}",
+                content_right - content_left,
+                0.5 * scale,
+                max(1, px(1)),
+                from_end=True,
+            )
+            put_text(
+                fallback,
                 content_left,
                 sentence_bottom - px(6),
                 0.5 * scale,

@@ -177,8 +177,10 @@ def _wrap_arabic_lines(
     ويبقى صندوق البطاقة ثابتًا فلا تتحرك الواجهة مع كل كلمة جديدة.
     """
     words = text.split()
-    if not words:
+    if not words or max_lines <= 0:
         return ()
+    if not _ARABIC_RENDERING_AVAILABLE:
+        return (" ".join(words),)
 
     lines = []
     current = []
@@ -205,6 +207,9 @@ def _draw_arabic_paragraph(
     max_lines: int = 2,
 ) -> bool:
     """يرسم جملة عربية كاملة على سطر أو سطرين، متمركزة، بأكبر حجم ممكن."""
+    if not _ARABIC_RENDERING_AVAILABLE:
+        return False
+
     box_width = max(1, box_right - box_left)
     box_height = max(1, box_bottom - box_top)
     font_size, lines = _layout_arabic_lines(text, box_width, box_height, max_lines)

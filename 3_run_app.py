@@ -132,6 +132,8 @@ def run_realtime(
     landmarker_path: str = HAND_LANDMARKER_PATH,
     camera_index: int = 0,
     words_model_path: str = WORDS_MODEL_PATH,
+    *,
+    mirror: bool | None = None,
 ) -> None:
     """يشغّل التطبيق الكامل عبر ``src.ui.opencv_app.run_realtime``."""
     _opencv_run_realtime(
@@ -139,11 +141,10 @@ def run_realtime(
         landmarker_path=landmarker_path,
         camera_index=camera_index,
         words_model_path=words_model_path,
+        mirror=mirror,
         check_readiness_fn=check_system_readiness,
         print_readiness_fn=print_readiness_screen,
         classifier_cls=StaticSignClassifier,
-        load_words_artifact_fn=_load_words_artifact,
-        extract_model_estimator_fn=_extract_model_estimator,
         extractor_cls=HandExtractor,
         tts_cls=ArabicTTS,
         stt_cls=ArabicSTT,
