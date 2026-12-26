@@ -203,6 +203,7 @@ def run_realtime(
                         mode=snapshot.mode,
                         speaking=snapshot.speaking,
                         speech_text=snapshot.stt_text,
+                        mic_state=snapshot.stt_state,
                     ),
                 )
 
@@ -334,6 +335,7 @@ def main(argv: list[str] | None = None) -> None:
         for flag, key in (
             ("--arabic-text", "arabic_text"),
             ("--speech-text", "speech_text"),
+            ("--mic-state", "mic_state"),
             ("--prediction", "prediction"),
             ("--mode", "mode"),
             ("--width", "width"),
