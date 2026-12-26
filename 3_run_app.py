@@ -16,6 +16,7 @@
   F           — ملء الشاشة / الرجوع إلى نافذة عادية (يبدأ التطبيق بملء الشاشة)
 
 خيارات سطر الأوامر:
+  --ui opencv|gradio — واجهة التشغيل (الافتراضي opencv، وgradio اختيارية).
   --preview out.png — يرسم شاشة من شاشات الخدمة على إطار اختباري ويحفظها كصورة.
   --stage start|live|speaking — أي شاشة تُرسم مع --preview (الافتراضي live).
 """
@@ -152,5 +153,23 @@ def run_realtime(
     )
 
 
+def main(argv: list[str] | None = None) -> None:
+    """نقطة الدخول: OpenCV افتراضياً، أو Gradio عبر ``--ui gradio``."""
+    args = list(sys.argv if argv is None else argv)
+    ui = "opencv"
+    if "--ui" in args:
+        index = args.index("--ui")
+        if len(args) > index + 1:
+            ui = args[index + 1].strip().lower()
+            args = args[:index] + args[index + 2 :]
+
+    if ui == "gradio":
+        from src.ui.gradio_app import main as gradio_main
+
+        gradio_main(args)
+        return
+    _opencv_main(args)
+
+
 if __name__ == "__main__":
-    _opencv_main(sys.argv)
+    main(sys.argv)
