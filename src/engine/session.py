@@ -11,19 +11,16 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from sklearn.ensemble import ExtraTreesClassifier
+
 from src.audio.stt import ArabicSTT, STTResult
 from src.audio.tts import ArabicTTS
 from src.config import ARABIC_TO_FOLDER, FOLDER_TO_ARABIC
 from src.engine.readiness import LETTERS_MODEL_PATH, WORDS_MODEL_PATH
 from src.engine.state import AppState, FrameSnapshot
-from src.engine.word_tracker import (
-    WORD_CONFIDENCE_THRESHOLD,
-    WordWindowTracker,
-    _build_word_frame_features,
-    _extract_model_estimator,
-    _load_words_artifact,
-)
+from src.engine.word_tracker import WordWindowTracker, _build_word_frame_features
 from src.models.static_classifier import StaticSignClassifier
+from src.models.word_classifier import WordSignClassifier
 from src.nlp.deduplicator import Deduplicator
 from src.vision.hand_extractor import HandExtractor
 
@@ -72,8 +69,6 @@ class WesalEngine:
         extractor_cls: Any = HandExtractor,
         tts_cls: Any = ArabicTTS,
         stt_cls: Any = ArabicSTT,
-        load_words_artifact: Any = _load_words_artifact,
-        extract_model_estimator: Any = _extract_model_estimator,
     ) -> None:
         self.model_path = model_path
         self.words_model_path = words_model_path
@@ -89,8 +84,15 @@ class WesalEngine:
         # 2) نموذج الكلمات (اختياري)
         if words_estimator is _UNSET:
             try:
-                words_artifact = load_words_artifact(words_model_path)
-                self.words_estimator = extract_model_estimator(words_artifact)
+                classifier = WordSignClassifier.load(words_model_path)
+                model = classifier.model
+                forest = getattr(model, "named_steps", {}).get("clf", model)
+                if isinstance(forest, ExtraTreesClassifier):
+                    forest.n_jobs = 1
+                self.words_estimator = classifier
+            except FileNotFoundError:
+                print(f"[Info] وضع الكلمات غير نشط لعدم توفر ({words_model_path}).")
+                self.words_estimator = None
             except Exception as exc:
                 print(
                     f"[Warning] تعذر تحميل نموذج الكلمات ({words_model_path}): {exc}"
@@ -178,14 +180,29 @@ class WesalEngine:
 
     def process_frame(self, frame, *, active: bool = True) -> FrameSnapshot:
         """يعالج إطاراً واحداً ويعيد ``FrameSnapshot`` بالحالة والنتيجة الحالية."""
-        # نافذة الكلمات بتتقاس بمدة الإشارة، فبنقيس معدل إطارات
-        # الكاميرا مرة كل ثانية ونظبّط حجم النافذة عليه
+        now = time.monotonic()
+        if not active:
+            self._fps_window_frames = 0
+            self._fps_window_start = now
+            stt_text, stt_status, stt_has_error = self.state.get_stt_snapshot()
+            return FrameSnapshot(
+                arabic_text=self.state.get_sign_text(),
+                mode=self.state.get_mode(),
+                tts_enabled=bool(self.state.tts_enabled),
+                stt_available=self.stt_available,
+                stt_listening=bool(getattr(self.stt, "is_listening", False)),
+                stt_text=stt_text,
+                stt_status=stt_status,
+                stt_has_error=stt_has_error,
+            )
+
+        # Measure only active frames, without time spent on the start screen.
         self._fps_window_frames += 1
-        fps_elapsed = time.monotonic() - self._fps_window_start
+        fps_elapsed = now - self._fps_window_start
         if fps_elapsed >= 1.0:
             self.word_tracker.set_fps(self._fps_window_frames / fps_elapsed)
             self._fps_window_frames = 0
-            self._fps_window_start = time.monotonic()
+            self._fps_window_start = now
 
         current_mode = self.state.get_mode()
         if current_mode == "words":
@@ -215,12 +232,12 @@ class WesalEngine:
                 conf = word_conf
                 if word_feat is None:
                     hand_status = "NO HAND"
-                elif conf >= WORD_CONFIDENCE_THRESHOLD and label:
+                elif label:
                     hand_status = "HAND DETECTED"
                 else:
                     hand_status = "UNCERTAIN"
 
-                if triggered and arabic_word and conf >= WORD_CONFIDENCE_THRESHOLD:
+                if triggered and arabic_word:
                     self.state.set_sign_text(arabic_word)
                     new_word = arabic_word
 
@@ -251,7 +268,7 @@ class WesalEngine:
         # النطق: أحدث كلمة فوراً بلا طابور —
         # والكلمة الجديدة تلغي ما قبلها وتوقف ما يُنطق الآن.
         spoken_unit = ""
-        if active and self.tts is not None and self.tts.auto_speak:
+        if self.tts is not None and self.tts.auto_speak:
             unit = ""
             if current_mode == "words":
                 unit = new_word
@@ -314,6 +331,7 @@ class WesalEngine:
         if action == "backspace":
             if self.state.get_mode() == "letters":
                 text = self.dedup.backspace()
+                self._spoken_word_count = len(text.split())
                 self.state.set_sign_text(text)
                 return text
             return self.state.get_sign_text()

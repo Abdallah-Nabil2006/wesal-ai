@@ -7,6 +7,7 @@ src/engine/word_tracker.py
 from __future__ import annotations
 
 from collections import deque
+from math import ceil
 import os
 import pickle
 
@@ -24,6 +25,7 @@ from src.config import (
     WORDS_MODEL_PATH as _CONFIG_WORDS_MODEL_PATH,
 )
 from src.vision.sequence_preprocessor import (
+    MIN_SEQUENCE_LENGTH,
     MOTION_THRESHOLD as SEQUENCE_MOTION_THRESHOLD,
     process_sequence,
 )
@@ -39,6 +41,9 @@ WORD_PAUSE_FRAMES = 10      # توقف قصير بعد الحركة يعني إ�
 WORD_COOLDOWN_FRAMES = 15   # فاصل بعد كل كلمة عشان ما تتكررش مرتين
 WORD_MOTION_THRESHOLD = SEQUENCE_MOTION_THRESHOLD
 WORD_CONFIDENCE_THRESHOLD = 0.35
+REFERENCE_FPS = 30.0
+NO_HAND_RESET_SECONDS = 0.4
+TIME_EPSILON = 1e-9
 
 
 def _load_words_artifact(words_model_path: str = WORDS_MODEL_PATH):
@@ -83,8 +88,6 @@ def _build_word_frame_features(
         return None
     if arr.size == WORD_FEATURE_DIM:
         return arr
-    if arr.size > WORD_FEATURE_DIM:
-        return arr[:WORD_FEATURE_DIM]
     if arr.size == WORD_FEATURE_DIM - 2 and wrist_xy is not None:
         wrist = np.asarray(wrist_xy, dtype=np.float32).reshape(-1)
         if wrist.size != 2 or not np.all(np.isfinite(wrist)):
@@ -113,18 +116,24 @@ class WordWindowTracker:
         window_frames: int = WORD_WINDOW_FRAMES,
         min_frames: int = WORD_MIN_FRAMES,
         pause_frames: int = WORD_PAUSE_FRAMES,
+        confidence_margin: float = 0.12,
     ):
         self.seq_len = seq_len
         self.feature_dim = feature_dim
-        self.cooldown_frames = max(0, cooldown_frames)
         self.motion_threshold = motion_threshold
-        self.min_frames = max(2, min_frames)
-        self.pause_frames = max(1, pause_frames)
-        self._window_frames = max(self.min_frames, window_frames)
+        self.confidence_margin = confidence_margin
+        # Legacy frame arguments specify durations at the training reference rate.
+        self._min_seconds = max(2, min_frames) / REFERENCE_FPS
+        self._pause_seconds = max(1, pause_frames) / REFERENCE_FPS
+        self._cooldown_seconds = max(0, cooldown_frames) / REFERENCE_FPS
+        self._fps = REFERENCE_FPS
+        self._frame_seconds = 1 / self._fps
+        self._window_frames = max(min_frames, window_frames, 2)
         self._buffer: deque[np.ndarray] = deque(maxlen=self._window_frames)
         self._previous: np.ndarray | None = None
-        self._static_run = 0
-        self._cooldown = 0
+        self._static_run = 0.0
+        self._cooldown = 0.0
+        self._no_hand_time = 0.0
         self.last_word_label: str = ""
         self.last_word_arabic: str = ""
         self.last_confidence: float = 0.0
@@ -139,18 +148,24 @@ class WordWindowTracker:
         """يظبّط حجم النافذة على مدة الإشارة بمعدل إطارات الكاميرا الحقيقي."""
         if not np.isfinite(fps) or fps <= 1.0:
             return
+        self._fps = fps
+        self._frame_seconds = 1 / fps
         wanted = int(round(fps * WORD_WINDOW_SECONDS))
-        wanted = max(self.min_frames * 2, min(wanted, 300))
+        wanted = max(2 * ceil(self._min_seconds * fps), min(wanted, 300))
         if wanted == self._window_frames:
             return
         self._window_frames = wanted
         self._buffer = deque(self._buffer, maxlen=wanted)
 
-    def reset(self) -> None:
+    def _clear_window(self) -> None:
         self._buffer.clear()
         self._previous = None
-        self._static_run = 0
-        self._cooldown = 0
+        self._static_run = 0.0
+
+    def reset(self) -> None:
+        self._clear_window()
+        self._no_hand_time = 0.0
+        self._cooldown = 0.0
         self.status_note = "COLLECTING"
 
     def _last_result(self) -> tuple[str, str, float, bool]:
@@ -164,43 +179,48 @@ class WordWindowTracker:
         """
         يضيف فريم (65,) ويعيد (label, arabic_word, confidence, triggered_now).
         """
+        cooling = self._cooldown > TIME_EPSILON
+        self._cooldown = max(0.0, self._cooldown - self._frame_seconds)
         if frame_features is None:
+            self._no_hand_time += self._frame_seconds
+            if self._no_hand_time > NO_HAND_RESET_SECONDS + TIME_EPSILON:
+                self._clear_window()
             self._previous = None
-            self._static_run = 0
+            self._static_run = 0.0
             self.status_note = "NO HAND"
             return self._last_result()
 
+        self._no_hand_time = 0.0
         vector = np.asarray(frame_features, dtype=np.float32).reshape(self.feature_dim)
-
+        # Motion is measured per frame, so scale the training threshold to this FPS.
+        motion_threshold = self.motion_threshold * REFERENCE_FPS / self._fps
         step_motion = 0.0
         if self._previous is not None:
             step_motion = float(np.mean(np.abs(vector - self._previous)))
         self._previous = vector
 
-        if self._cooldown > 0:
-            self._cooldown -= 1
+        if cooling:
             self.status_note = "COOLDOWN"
             return self._last_result()
 
         self._buffer.append(vector)
         self._static_run = (
-            self._static_run + 1 if step_motion <= self.motion_threshold else 0
+            self._static_run + self._frame_seconds
+            if step_motion <= motion_threshold else 0.0
         )
 
-        if len(self._buffer) < self.min_frames:
+        if len(self._buffer) * self._frame_seconds + TIME_EPSILON < self._min_seconds:
             self.status_note = f"BUFFERING {len(self._buffer)}/{self._window_frames}"
             return self._last_result()
 
         window_full = len(self._buffer) >= self._window_frames
-        if not (window_full or self._static_run >= self.pause_frames):
+        if not window_full and self._static_run + TIME_EPSILON < self._pause_seconds:
             self.status_note = f"WATCHING {len(self._buffer)}/{self._window_frames}"
             return self._last_result()
 
         raw_sequence = np.stack(self._buffer, axis=0).astype(np.float32)
-        self._buffer.clear()
-        self._previous = None
-        self._static_run = 0
-        self._cooldown = self.cooldown_frames
+        self._clear_window()
+        self._cooldown = self._cooldown_seconds
 
         if estimator is None:
             self.status_note = "MODEL MISSING"
@@ -210,7 +230,8 @@ class WordWindowTracker:
             sequence = process_sequence(
                 raw_sequence,
                 target_length=self.seq_len,
-                motion_threshold=self.motion_threshold,
+                motion_threshold=motion_threshold,
+                min_sequence_length=max(2, ceil(MIN_SEQUENCE_LENGTH * self._fps / REFERENCE_FPS)),
             )
         except ValueError:
             self.status_note = "LOW MOTION"
@@ -220,9 +241,17 @@ class WordWindowTracker:
 
         confidence = 1.0
         if hasattr(estimator, "predict_proba"):
-            probs = np.asarray(estimator.predict_proba(batch), dtype=np.float32)
-            idx = int(np.argmax(probs[0]))
-            confidence = float(probs[0, idx])
+            probs = np.asarray(estimator.predict_proba(batch), dtype=float)[0]
+            idx = int(np.argmax(probs))
+            confidence = float(probs[idx])
+            runner_up = float(np.partition(probs, -2)[-2]) if probs.size > 1 else 0.0
+            margin = confidence - runner_up
+            if (
+                confidence + 1e-8 < WORD_CONFIDENCE_THRESHOLD
+                or margin + 1e-8 < self.confidence_margin
+            ):
+                self.status_note = "UNCERTAIN"
+                return "", "", confidence, False
             classes = getattr(estimator, "classes_", None)
             label = (
                 str(classes[idx])
