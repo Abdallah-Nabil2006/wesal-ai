@@ -1,0 +1,4 @@
+# واجهة Gradio الاختيارية — مش مطلوبة للتشغيل الافتراضي ولا للاختبارات.
+# ثبّتها لما تحب تشغّل: python 3_run_app.py --ui gradio
+-r requirements.txt
+gradio
