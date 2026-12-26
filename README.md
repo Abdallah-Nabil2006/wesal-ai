@@ -64,7 +64,7 @@ python 3_run_app.py
 | `src/models/` و`saved_models/` | كود النماذج، وملفاتها الجاهزة وملخصات التدريب. |
 | `src/audio/` | النطق بالعربية وتحويل الكلام إلى نص. |
 | `src/nlp/` | تثبيت الحروف وإزالة التكرار، والمصحح الإملائي `ArabicSpellCorrector` (اختياري عبر `enable_spell_corrector`)، ونموذج السياق غير متصل بالتشغيل الحي. |
-| `data/` و`src/data/` | ميزات الحروف (`data/letters/`) وتسلسلات الكلمات الخام والمعالجة (`data/words/`)، وأدوات التحقق والتقسيم. |
+| `data/` و`src/data/` | ميزات الحروف (`data/letters/`) وتسلسلات الكلمات الخام والمعالجة والمراجع الذهبية (`data/words/`)، وأدوات التحقق والتقسيم وبوابة جودة التسجيلات. |
 | `tests/` | اختبارات البيانات والنماذج والمحرك والواجهة والصوت. |
 
 لإعادة التدريب بشكل منفصل عن التشغيل: `1_extract_data.py` يجمع ميزات الحروف و`2_train_model.py` يدرب نموذجها. للكلمات: `4_collect_words.py` يجمع تسجيلات النقاط، و`python -m src.vision.sequence_preprocessor` يعالجها، و`5_train_words.py` يدرب نموذج الكلمات. سكريبتات التدريب تكتب إلى `saved_models/`؛ لا تشغّلها إذا كنت تريد الحفاظ على النماذج المرفقة.
@@ -76,6 +76,30 @@ python 3_run_app.py
 - تحويل الكلام إلى نص يعتمد على Google والاتصال بالإنترنت. النطق يستخدم Edge TTS عند توفره، والبديل المحلي يعتمد على الأصوات المثبّتة. إذا لم تتوفر حزم عرض العربية، تُظهر الواجهة أسماء الإشارات النصية أو تنبيه عدم توفر العرض.
 - `ArabicSpellCorrector` مربوط اختياريًا: `WesalEngine(enable_spell_corrector=True)` يصحّح آخر كلمة مكتملة عند المسافة، وهو مغلق افتراضيًا لأن التصحيح قد يغيّر اسماً صحيحاً. نموذج السياق `NGramModel` غير مربوط بالتشغيل الفعلي بعد.
 
+## Data quality gate | بوابة جودة البيانات
+
+`4_collect_words.py` يقدر يفحص كل تسجيل وقت جمعه، قبل ما يوصل للتدريب:
+
+```bash
+python 4_collect_words.py --quality-gate
+python 4_collect_words.py --quality-gate --save-reference
+```
+
+- فحوصات سريعة: نسبة ظهور اليد، طول المقطع، ووجود حركة فعلية.
+- مقارنة DTW (NumPy فقط بنافذة Sakoe-Chiba) بالمراجع الذهبية في `data/words/references/`؛ تُقارن فروق حركة الرسغ بدل مكانه المطلق، فمكان اليد على الشاشة ما يغيّرش النتيجة.
+- كل تسجيل يرجع `ACCEPT` أو `REVIEW` أو `REJECT` مع درجة من 100 وسبب واضح. عتبات القبول والرفض تتعاير تلقائياً من المراجع، وبقيم افتراضية آمنة لو فيه مرجع واحد.
+- `--save-reference` يحفظ التسجيلات المقبولة كمراجع للكلمة، فالبوابة تقوى كل ما تتجمع تسجيلات.
+
+وللتقييم الواقعي على بث مستمر (فيديو أو تسلسل `.npy`) مع ملف توقيتات `[{"word": "salam", "start_s": 5.0, "end_s": 7.2}]`:
+
+```bash
+python experiments/eval_realtime_stream.py --synthetic
+python experiments/eval_realtime_stream.py --npy stream.npy --timings stream.json --fps 30
+python experiments/eval_realtime_stream.py --video clip.mp4 --timings clip.json
+```
+
+التقرير (JSON و Markdown) بيتكتب في `experiments/reports/` وفيه stream recall و precision وعدد التنبيهات الخاطئة في الدقيقة ومتوسط التأخير، وتفصيل لكل كلمة.
+
 ## Tests | الاختبارات
 
 ```bash
@@ -83,4 +107,4 @@ python -m pip install pytest
 pytest -p no:cacheprovider -q
 ```
 
-اختبارات المرحلة الثالثة في [`tests/test_stage3_accuracy.py`](tests/test_stage3_accuracy.py) تغطي تغيّر الـ FPS، تفريغ النافذة، فارق الثقة، وشاشة البداية والتحكم في الواجهة. اختبارات المرحلة الرابعة في [`tests/test_stage4_audio_nlp.py`](tests/test_stage4_audio_nlp.py) تغطي إلغاء النطق عند وصول كلمة أحدث، والـ Circuit Breaker عند فشل الشبكة، وإغلاق محرك الأوفلاين، والتبديل السريع للميكروفون، وحدّ حجم طابور النتائج، وتصحيح الكلمة عند المسافة. اختبارات الكاميرا والنافذة والصوت تستخدم بدائل اختبارية، فلا تستبدل تجربة التطبيق على جهاز فعلي.
+اختبارات المرحلة الثالثة في [`tests/test_stage3_accuracy.py`](tests/test_stage3_accuracy.py) تغطي تغيّر الـ FPS، تفريغ النافذة، فارق الثقة، وشاشة البداية والتحكم في الواجهة. اختبارات المرحلة الرابعة في [`tests/test_stage4_audio_nlp.py`](tests/test_stage4_audio_nlp.py) تغطي إلغاء النطق عند وصول كلمة أحدث، والـ Circuit Breaker عند فشل الشبكة، وإغلاق محرك الأوفلاين، والتبديل السريع للميكروفون، وحدّ حجم طابور النتائج، وتصحيح الكلمة عند المسافة. اختبارات المرحلة الخامسة في [`tests/test_stage5_quality_gate_and_eval.py`](tests/test_stage5_quality_gate_and_eval.py) تغطي فحوصات الجودة، ثبات DTW أمام السرعة ومكان اليد، معايرة العتبات، وحساب مقاييس البث المستمر. اختبارات الكاميرا والنافذة والصوت تستخدم بدائل اختبارية، فلا تستبدل تجربة التطبيق على جهاز فعلي.
