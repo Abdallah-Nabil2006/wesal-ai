@@ -22,6 +22,7 @@ from src.engine.word_tracker import WordWindowTracker, _build_word_frame_feature
 from src.models.static_classifier import StaticSignClassifier
 from src.models.word_classifier import WordSignClassifier
 from src.nlp.deduplicator import Deduplicator
+from src.nlp.spell_corrector import ArabicSpellCorrector
 from src.vision.hand_extractor import HandExtractor
 
 _UNSET: Any = object()
@@ -62,6 +63,8 @@ class WesalEngine:
         extractor: Any = _UNSET,
         dedup: Deduplicator | None = None,
         word_tracker: WordWindowTracker | None = None,
+        enable_spell_corrector: bool = False,
+        spell_corrector: ArabicSpellCorrector | None = None,
         state: AppState | None = None,
         tts: Any = _UNSET,
         stt: Any = _UNSET,
@@ -132,6 +135,13 @@ class WesalEngine:
         self.word_tracker = (
             word_tracker if word_tracker is not None else WordWindowTracker()
         )
+        # التصحيح الإملائي اختياري ومغلق افتراضيًا حتى لا يغيّر سلوك المرحلة الثالثة
+        if spell_corrector is not None:
+            self.spell_corrector = spell_corrector
+        elif enable_spell_corrector:
+            self.spell_corrector = ArabicSpellCorrector()
+        else:
+            self.spell_corrector = None
 
         # 5) خدمة TTS
         if tts is _UNSET:
@@ -194,6 +204,7 @@ class WesalEngine:
                 stt_text=stt_text,
                 stt_status=stt_status,
                 stt_has_error=stt_has_error,
+                stt_state=self._stt_state(),
             )
 
         # Measure only active frames, without time spent on the start screen.
@@ -297,9 +308,29 @@ class WesalEngine:
             stt_text=stt_text,
             stt_status=stt_status,
             stt_has_error=stt_has_error,
+            stt_state=self._stt_state(),
             new_word=new_word,
             spoken_unit=spoken_unit,
         )
+
+    def _correct_last_word(self, text: str) -> str:
+        """يصحّح آخر كلمة مكتملة بعد المسافة، ويرجع النص كما هو لو لم يجد بديلاً."""
+        words = text.split()
+        if not words:
+            return text
+        corrected, _confidence, _candidates = self.spell_corrector.correct(words[-1])
+        if not corrected:
+            return text
+        return " ".join(words[:-1] + [corrected]) + " "
+
+    def _stt_state(self) -> str:
+        """حالة الميكروفون المعروضة على الشاشة (idle / listening / error)."""
+        if self.stt is None:
+            return "unavailable"
+        state = getattr(self.stt, "state", None)
+        if isinstance(state, str) and state:
+            return state
+        return "listening" if getattr(self.stt, "is_listening", False) else "idle"
 
     def handle_action(self, action: str) -> Any:
         """ينفّذ أمر تحكم على الجلسة الحالية.
@@ -324,6 +355,8 @@ class WesalEngine:
         if action == "add_space":
             if self.state.get_mode() == "letters":
                 text = self.dedup.add_space()
+                if self.spell_corrector is not None:
+                    text = self.dedup.set_text(self._correct_last_word(text))
                 self.state.set_sign_text(text)
                 return text
             return self.state.get_sign_text()

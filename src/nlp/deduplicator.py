@@ -107,5 +107,10 @@ class Deduplicator:
 
         return self.text
 
+    def set_text(self, text):
+        """تثبيت نص مصحّح (مثل نتيجة التصحيح الإملائي) دون لمس عدّادات التثبيت."""
+        self.text = text
+        return self.text
+
     def get_text(self):
         return self.text

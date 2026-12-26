@@ -10,5 +10,12 @@ src/nlp/__init__.py
 """
 
 from .context_model import NGramModel, ContextSelector
+from .deduplicator import Deduplicator
+from .spell_corrector import ArabicSpellCorrector
 
-__all__ = ["NGramModel", "ContextSelector"]
+__all__ = [
+    "NGramModel",
+    "ContextSelector",
+    "Deduplicator",
+    "ArabicSpellCorrector",
+]

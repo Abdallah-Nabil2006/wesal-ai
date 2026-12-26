@@ -282,31 +282,9 @@ class HandExtractor:
         Extract 21 hand landmarks from a BGR frame and return a normalized
         63-element float32 vector, or None if no valid hand is detected.
         """
-        if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+        landmarks = self._detect_raw_landmarks(frame_bgr)
+        if landmarks is None:
             return None
-
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-
-        if self.use_legacy:
-            results = self.hands.process(rgb)
-            if not results.multi_hand_landmarks:
-                return None
-            landmarks = results.multi_hand_landmarks[0].landmark
-        else:
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-
-            if self.static_mode:
-                results = self.detector.detect(mp_image)
-            else:
-                now_ms = time.monotonic_ns() // 1_000_000
-                timestamp_ms = max(now_ms, self._last_timestamp_ms + 1)
-                self._last_timestamp_ms = timestamp_ms
-                results = self.detector.detect_for_video(mp_image, timestamp_ms)
-
-            if not results.hand_landmarks:
-                return None
-            landmarks = results.hand_landmarks[0]
-
         return self.normalize_landmarks(landmarks, align_rotation=self.align_rotation)
     
     def _detect_raw_landmarks(self, frame_bgr: np.ndarray):
