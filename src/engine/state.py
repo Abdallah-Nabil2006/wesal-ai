@@ -27,6 +27,8 @@ class FrameSnapshot:
     stt_text: str = ""
     stt_status: str = ""
     stt_has_error: bool = False
+    # حالة الميكروفون المعروضة على الشاشة: idle / listening / error / unavailable
+    stt_state: str = "idle"
     new_word: str = ""
     spoken_unit: str = ""
 
