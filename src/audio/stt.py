@@ -39,6 +39,10 @@ except ImportError:
     _PYAUDIO_AVAILABLE = False
 
 
+# أقصى عدد نتائج محفوظة في الطابور قبل إسقاط الأقدم (منع تضخّم الذاكرة)
+MAX_QUEUED_RESULTS = 32
+
+
 # ---------------------------------------------------------------------------
 # STTResult — حاوية مخرجات التعرف
 # ---------------------------------------------------------------------------
@@ -108,13 +112,40 @@ class ArabicSTT:
         # متغيرات الخيط الخلفي
         self._listening = False
         self._stop_event = threading.Event()
-        self._result_queue: queue.Queue[STTResult] = queue.Queue()
+        self._result_queue: queue.Queue[STTResult] = queue.Queue(
+            maxsize=MAX_QUEUED_RESULTS
+        )
         self._bg_thread: Optional[threading.Thread] = None
+        # قفل دورة الحياة: يمنع فتح خيطين على نفس الميكروفون
+        self._lifecycle_lock = threading.RLock()
+        # قفل حالة الميكروفون المعروضة في الواجهة
+        self._status_lock = threading.Lock()
+        self._state = "idle"
+        self._last_error = ""
 
     @property
     def is_listening(self) -> bool:
         """هل خيط الاستماع المستمر يعمل حالياً بالفعل؟"""
         return self._listening
+
+    @property
+    def state(self) -> str:
+        """حالة الميكروفون: ``idle`` أو ``listening`` أو ``error``."""
+        with self._status_lock:
+            return self._state
+
+    @property
+    def last_error(self) -> str:
+        """آخر رسالة خطأ من الميكروفون (فارغة إن لم يوجد)."""
+        with self._status_lock:
+            return self._last_error
+
+    def _set_state(self, state: str, error: str = "") -> None:
+        """تحديث حالة الميكروفون ورسالة الخطأ الأخيرة."""
+        with self._status_lock:
+            self._state = state
+            if error:
+                self._last_error = error
 
     def set_cloud_consent(self, granted: bool) -> None:
         """تحديث موافقة المستخدم على إرسال الصوت لخدمة Google STT."""
@@ -194,41 +225,53 @@ class ArabicSTT:
         bool
             True إذا بدأ خيط الاستماع بنجاح (أو كان يعمل بالفعل)، وFalse عند الفشل.
         """
-        if not _PYAUDIO_AVAILABLE:
-            err = STTResult.failure(
-                "[STT] مكتبة 'pyaudio' غير مثبتة — لا يمكن فتح الميكروفون."
-            )
-            self._emit_result(err)
-            return False
+        with self._lifecycle_lock:
+            if not _PYAUDIO_AVAILABLE:
+                err = STTResult.failure(
+                    "[STT] مكتبة 'pyaudio' غير مثبتة — لا يمكن فتح الميكروفون."
+                )
+                self._set_state("error", err.error)
+                self._emit_result(err)
+                return False
 
-        if not self.cloud_consent:
-            err = STTResult.failure(
-                "[STT] لم تُمنح الموافقة لإرسال الصوت إلى Google STT."
-            )
-            self._emit_result(err)
-            return False
+            if not self.cloud_consent:
+                err = STTResult.failure(
+                    "[STT] لم تُمنح الموافقة لإرسال الصوت إلى Google STT."
+                )
+                self._set_state("error", err.error)
+                self._emit_result(err)
+                return False
 
-        if self._listening:
+            # خيط واحد فقط يفتح الميكروفون
+            if self._listening or (
+                self._bg_thread is not None and self._bg_thread.is_alive()
+            ):
+                return True
+
+            self._stop_event.clear()
+            self._listening = True
+            self._set_state("listening")
+            self._bg_thread = threading.Thread(
+                target=self._streaming_loop, daemon=True, name="ArabicSTT-Stream"
+            )
+            self._bg_thread.start()
             return True
-
-        self._stop_event.clear()
-        self._listening = True
-        self._bg_thread = threading.Thread(
-            target=self._streaming_loop, daemon=True, name="ArabicSTT-Stream"
-        )
-        self._bg_thread.start()
-        return True
 
     def stop_listening(self) -> None:
         """إيقاف الاستماع المستمر والانتظار حتى ينتهي الخيط الخلفي بأمان."""
-        self._stop_event.set()
-        if (
-            self._bg_thread is not None
-            and self._bg_thread.is_alive()
-            and self._bg_thread is not threading.current_thread()
-        ):
-            self._bg_thread.join(timeout=3.0)
-        self._listening = False
+        with self._lifecycle_lock:
+            self._stop_event.set()
+            thread = self._bg_thread
+            if (
+                thread is not None
+                and thread.is_alive()
+                and thread is not threading.current_thread()
+            ):
+                thread.join(timeout=3.0)
+            self._listening = False
+            # نُبقي حالة الخطأ ظاهرة حتى يعرف المستخدم السبب
+            if self.state != "error":
+                self._set_state("idle")
 
     def get_result(
         self, block: bool = False, timeout: float = 1.0
@@ -244,8 +287,20 @@ class ArabicSTT:
     # ------------------------------------------------------------------
 
     def _emit_result(self, result: STTResult) -> None:
-        """إرسال النتيجة إلى الـ Queue و الـ Callback بأمان."""
-        self._result_queue.put(result)
+        """إرسال النتيجة إلى الـ Queue و الـ Callback بأمان.
+
+        الطابور محدود الحجم: عند امتلائه يُسقط الأقدم ويُبقي الأحدث.
+        """
+        for _ in range(MAX_QUEUED_RESULTS + 1):
+            try:
+                self._result_queue.put_nowait(result)
+                break
+            except queue.Full:
+                try:
+                    self._result_queue.get_nowait()
+                    self._result_queue.task_done()
+                except queue.Empty:
+                    continue
         if self.on_result is not None:
             try:
                 self.on_result(result)
@@ -274,11 +329,17 @@ class ArabicSTT:
                         continue
 
         except OSError as exc:
-            self._emit_result(STTResult.failure(f"[STT] تعذّر فتح الميكروفون: {exc}"))
+            message = f"[STT] تعذّر فتح الميكروفون: {exc}"
+            self._set_state("error", message)
+            self._emit_result(STTResult.failure(message))
         except Exception as exc:
-            self._emit_result(STTResult.failure(f"[STT] خطأ في خيط الاستماع: {exc}"))
+            message = f"[STT] خطأ في خيط الاستماع: {exc}"
+            self._set_state("error", message)
+            self._emit_result(STTResult.failure(message))
         finally:
             self._listening = False
+            if self.state == "listening":
+                self._set_state("idle")
 
     def _recognize(self, audio: "sr.AudioData") -> STTResult:
         """إرسال بيانات الصوت إلى Google STT وإرجاع النتيجة كـ STTResult."""
