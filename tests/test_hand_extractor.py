@@ -604,6 +604,9 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
         def read(self):
             return True, np.zeros((10, 10, 3), dtype=np.uint8)
 
+        def get(self, prop):
+            return 30.0
+
         def release(self):
             events.append("cap.release")
 
@@ -634,6 +637,10 @@ def test_run_realtime_releases_camera_and_extractor_on_exception(
     monkeypatch.setattr(app_mod.cv2, "namedWindow", lambda *args: None)
     monkeypatch.setattr(app_mod.cv2, "resizeWindow", lambda *args: None)
     monkeypatch.setattr(app_mod.cv2, "setWindowProperty", lambda *args: None)
+    monkeypatch.setattr(app_mod.cv2, "getWindowProperty", lambda *args: 1)
+    monkeypatch.setattr(app_mod.cv2, "imshow", lambda *args: None)
+    # Inference starts only after the user leaves the start screen.
+    monkeypatch.setattr(app_mod.cv2, "waitKey", lambda *args: ord(" "))
     monkeypatch.setattr(
         app_mod.cv2,
         "destroyAllWindows",
