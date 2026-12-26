@@ -1,3 +1,4 @@
+import argparse
 import re
 import time
 from pathlib import Path
@@ -6,6 +7,13 @@ import cv2
 import numpy as np
 
 from src.config import WORD_FEATURE_DIM, WORD_TO_ARABIC, WORDS_RAW_DIR
+from src.data.quality_gate import (
+    ACCEPT,
+    REVIEW,
+    QualityGate,
+    QualityVerdict,
+    save_reference,
+)
 from src.vision.hand_extractor import HandExtractor
 
 OFFICIAL_WORDS: dict[str, str] = dict(WORD_TO_ARABIC)
@@ -128,6 +136,22 @@ def find_next_rep_index(output_root: Path, word: str, subject_id: str) -> int:
     return rep
 
 
+def review_quality_verdict(verdict: QualityVerdict, ask=input) -> bool:
+    """Print a quality verdict and decide whether the repetition gets saved."""
+    if verdict.status == ACCEPT:
+        print(f"[Gate] ACCEPT | score {verdict.score:.1f}/100")
+        return True
+
+    detail = " | ".join(verdict.reasons)
+    if verdict.status == REVIEW:
+        print(f"[Gate] REVIEW | score {verdict.score:.1f}/100 | {detail}")
+        answer = ask("Save this repetition anyway? [y/N]: ")
+        return str(answer).strip().lower() in {"y", "yes"}
+
+    print(f"[Gate] REJECT | {detail}")
+    return False
+
+
 def draw_clean_hud(
     frame: np.ndarray,
     word: str,
@@ -207,10 +231,16 @@ def collect_words(
     output_root: Path = DEFAULT_OUTPUT_ROOT,
     camera_index: int = 0,
     max_duration_sec: float = MAX_RECORDING_SECONDS,
+    quality_gate: QualityGate | None = None,
+    save_references: bool = False,
+    ask=input,
 ) -> list[Path]:
     """
     Interactively collect 8-10 repetitions per official word and save each
     repetition as an independent (T, 65) float32 .npy array.
+
+    With ``quality_gate`` set, every repetition is judged before it is saved;
+    with ``save_references`` the accepted ones also join the golden reference bank.
     """
     if not (MIN_REPS <= reps_per_word <= MAX_REPS):
         raise ValueError(
@@ -238,6 +268,33 @@ def collect_words(
                 record_start = 0.0
                 frame_buffer: list[np.ndarray] = []
                 word_saved_paths: list[Path] = []
+                captured_frames = 0
+
+                def finish_rep(sequence: np.ndarray, captured: int) -> Path | None:
+                    """Run the quality gate, then save the repetition if it survives."""
+                    if quality_gate is not None:
+                        verdict = quality_gate.evaluate(
+                            word, sequence, total_frames=captured
+                        )
+                        if not review_quality_verdict(verdict, ask=ask):
+                            print(f"[Gate] Rep {rep} not saved. Please repeat the sign.")
+                            return None
+
+                    out_path = save_word_repetition(
+                        sequence=sequence,
+                        output_root=output_root,
+                        word=word,
+                        subject_id=subject_id,
+                        rep_index=base_rep_index + rep - 1,
+                    )
+                    print(f"[Saved] {out_path} | shape={sequence.shape}")
+
+                    if save_references:
+                        ref_path = save_reference(sequence, word, subject_id)
+                        print(f"[Reference] {ref_path}")
+                        if quality_gate is not None:
+                            quality_gate.reload()
+                    return out_path
 
                 print(
                     f"\n--- Word: {word} ({OFFICIAL_WORDS[word]}) | Target: {reps_per_word} reps ---"
@@ -257,6 +314,7 @@ def collect_words(
                     elapsed = (now - record_start) if state == "RECORDING" else 0.0
 
                     if state == "RECORDING":
+                        captured_frames += 1
                         if hand_detected:
                             frame_buffer.append(features)
 
@@ -268,20 +326,14 @@ def collect_words(
                                     f"({len(frame_buffer)} < {MIN_VALID_FRAMES}). Please repeat."
                                 )
                             else:
-                                file_idx = base_rep_index + rep - 1
-                                out_path = save_word_repetition(
-                                    sequence=seq,
-                                    output_root=output_root,
-                                    word=word,
-                                    subject_id=subject_id,
-                                    rep_index=file_idx,
-                                )
-                                saved_files.append(out_path)
-                                word_saved_paths.append(out_path)
-                                print(f"[Saved] {out_path} | shape={seq.shape}")
-                                rep += 1
+                                out_path = finish_rep(seq, captured_frames)
+                                if out_path is not None:
+                                    saved_files.append(out_path)
+                                    word_saved_paths.append(out_path)
+                                    rep += 1
                             state = "READY"
                             frame_buffer = []
+                            captured_frames = 0
                             elapsed = 0.0
 
                     draw_clean_hud(
@@ -311,6 +363,7 @@ def collect_words(
                                 state = "RECORDING"
                                 record_start = now
                                 frame_buffer = [features]
+                                captured_frames = 1
                         elif state == "RECORDING":
                             seq = validate_word_sequence(frame_buffer)
                             if seq is None:
@@ -319,20 +372,14 @@ def collect_words(
                                     f"({len(frame_buffer)} < {MIN_VALID_FRAMES} frames). Please repeat."
                                 )
                             else:
-                                file_idx = base_rep_index + rep - 1
-                                out_path = save_word_repetition(
-                                    sequence=seq,
-                                    output_root=output_root,
-                                    word=word,
-                                    subject_id=subject_id,
-                                    rep_index=file_idx,
-                                )
-                                saved_files.append(out_path)
-                                word_saved_paths.append(out_path)
-                                print(f"[Saved] {out_path} | shape={seq.shape}")
-                                rep += 1
+                                out_path = finish_rep(seq, captured_frames)
+                                if out_path is not None:
+                                    saved_files.append(out_path)
+                                    word_saved_paths.append(out_path)
+                                    rep += 1
                             state = "READY"
                             frame_buffer = []
+                            captured_frames = 0
 
                     elif key in (ord("d"), ord("D")):
                         if state == "RECORDING":
@@ -356,30 +403,84 @@ def collect_words(
     return saved_files
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Optional flags; anything left out is still asked interactively."""
+    parser = argparse.ArgumentParser(
+        description="Collect word sign repetitions for Wesal AI."
+    )
+    parser.add_argument("--subject", help="subject id (English letters, digits, _ or -)")
+    parser.add_argument("--words", help="comma-separated word keys, or 'all'")
+    parser.add_argument(
+        "--reps",
+        type=int,
+        default=None,
+        help=f"repetitions per word [{MIN_REPS}-{MAX_REPS}]",
+    )
+    parser.add_argument("--camera", type=int, default=0, help="camera index")
+    parser.add_argument(
+        "--quality-gate",
+        action="store_true",
+        help="judge every repetition before saving it",
+    )
+    parser.add_argument(
+        "--save-reference",
+        action="store_true",
+        help="also store accepted repetitions as golden references (turns the gate on)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+
     print("=== Wesal AI - Dynamic Word Data Collector ===")
     print("Official words:")
     for key, arabic in OFFICIAL_WORDS.items():
         print(f"  - {key:<14} : {arabic}")
 
     try:
-        raw_subject = input("\n1. Enter subject ID in English (e.g., mohamed, abdallah): ")
-        subject_id = sanitize_subject_id(raw_subject)
+        if args.subject:
+            subject_id = sanitize_subject_id(args.subject)
+        else:
+            subject_id = sanitize_subject_id(
+                input("\n1. Enter subject ID in English (e.g., mohamed, abdallah): ")
+            )
 
-        raw_words = input(
-            "2. Enter word key(s) comma-separated, or 'all' (e.g., salam, thank_you): "
-        )
-        words = parse_official_words(raw_words)
+        if args.words:
+            words = parse_official_words(args.words)
+        else:
+            words = parse_official_words(
+                input(
+                    "2. Enter word key(s) comma-separated, or 'all' (e.g., salam, thank_you): "
+                )
+            )
 
-        raw_reps = input(
-            f"3. Repetitions per word [{MIN_REPS}-{MAX_REPS}] (default {DEFAULT_REPS}): "
-        ).strip()
-        reps = int(raw_reps) if raw_reps else DEFAULT_REPS
+        if args.reps is not None:
+            reps = args.reps
+        else:
+            raw_reps = input(
+                f"3. Repetitions per word [{MIN_REPS}-{MAX_REPS}] (default {DEFAULT_REPS}): "
+            ).strip()
+            reps = int(raw_reps) if raw_reps else DEFAULT_REPS
+
+        gate = None
+        if args.quality_gate or args.save_reference:
+            gate = QualityGate()
+            print(f"[Gate] on | references: {gate.references_dir}")
+            if not gate.bank:
+                print(
+                    "[Gate] no golden references yet: fast checks only until some are saved."
+                )
+            if args.save_reference:
+                print("[Gate] accepted repetitions also become golden references.")
 
         saved = collect_words(
             words=words,
             subject_id=subject_id,
             reps_per_word=reps,
+            camera_index=args.camera,
+            quality_gate=gate,
+            save_references=args.save_reference,
         )
         print(f"\nCompleted. Total valid repetitions saved: {len(saved)}")
     except (ValueError, RuntimeError) as err:
