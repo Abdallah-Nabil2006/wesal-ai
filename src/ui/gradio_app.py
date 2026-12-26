@@ -71,9 +71,17 @@ def state_labels(engine) -> tuple[str, str, str, str]:
     )
 
 
+def to_bgr(frame):
+    """Gradio بيبعت الإطار RGB، والمحرك وMediaPipe متوقعين BGR."""
+    array = np.asarray(frame)
+    if array.ndim == 3 and array.shape[2] >= 3:
+        return np.ascontiguousarray(array[:, :, 2::-1])
+    return array
+
+
 def process_frame(engine, frame):
     """يعالج إطار كاميرا ويعيد قيم الواجهة: صورة، نص، تنبؤ، حالة، وتسميات."""
-    snapshot = engine.process_frame(frame)
+    snapshot = engine.process_frame(to_bgr(frame))
     prediction = (
         f"{snapshot.prediction} · {snapshot.confidence:.0%}"
         if snapshot.prediction
