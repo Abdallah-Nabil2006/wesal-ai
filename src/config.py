@@ -26,6 +26,8 @@ DATA_DIR: Path = PROJECT_ROOT / "data"
 LETTERS_DATA_DIR: Path = DATA_DIR / "letters"
 WORDS_RAW_DIR: Path = DATA_DIR / "words" / "raw"
 WORDS_PROCESSED_DIR: Path = DATA_DIR / "words" / "processed"
+# مراجع DTW الذهبية لبوابة الجودة (تُبنى تدريجياً أثناء جمع البيانات)
+WORDS_REFERENCES_DIR: Path = DATA_DIR / "words" / "references"
 
 # ---------------------------------------------------------------------------
 # أبعاد الميزات والتسلسلات الزمنية
