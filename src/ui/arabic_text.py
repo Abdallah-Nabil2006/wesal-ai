@@ -9,7 +9,6 @@ from __future__ import annotations
 from functools import lru_cache
 import os
 
-import cv2
 import numpy as np
 
 try:
@@ -33,6 +32,8 @@ from src.config import FONT_DIR as _CONFIG_FONT_DIR
 
 FONT_DIR = str(_CONFIG_FONT_DIR)
 ARABIC_FONT_FILES = ("IBMPlexSansArabic-Regular.ttf", "IBMPlexSansArabic-Bold.ttf")
+# لون النص (BGR) المقابل لـ RGB (245, 248, 250)
+TEXT_COLOR_BGR = (250, 248, 245)
 
 _FONT_FALLBACK_WARNED = False
 
@@ -277,7 +278,21 @@ def _draw_arabic_text(
         text_x = max(4, box_width - text_width - 8)
     text_y = max(0, (box_height - text_height) // 2)
 
-    region = Image.fromarray(cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2RGB))
-    region.paste((245, 248, 250), (text_x, text_y), mask)
-    frame[y1:y2, x1:x2] = cv2.cvtColor(np.asarray(region), cv2.COLOR_RGB2BGR)
+    region = frame[y1:y2, x1:x2]
+    # نلزق قناع النص على منطقة النص فقط بدمج ألفا متجهي، بدل تحويل
+    # الإطار كله بين OpenCV وPIL. نفس النتيجة البصرية بخطوة أسرع.
+    draw_width = min(text_width, box_width - text_x)
+    draw_height = min(text_height, box_height - text_y)
+    if draw_width <= 0 or draw_height <= 0:
+        return False
+
+    alpha = (
+        np.asarray(mask, dtype=np.float32)[:draw_height, :draw_width, None] / 255.0
+    )
+    target = region[text_y : text_y + draw_height, text_x : text_x + draw_width]
+    blended = (
+        target.astype(np.float32) * (1.0 - alpha)
+        + np.asarray(TEXT_COLOR_BGR, dtype=np.float32) * alpha
+    )
+    target[:] = blended.astype(np.uint8)
     return True
