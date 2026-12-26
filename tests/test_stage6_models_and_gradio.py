@@ -411,5 +411,8 @@ def test_run_app_ui_flag_dispatches_to_gradio(monkeypatch):
     app_mod.main(["3_run_app.py"])
     assert opened["argv"] == ["3_run_app.py"]
 
-    with pytest.raises(RuntimeError, match="requirements-ui.txt"):
-        app_mod.main(["3_run_app.py", "--ui", "gradio"])
+    monkeypatch.setattr(
+        gradio_app, "main", lambda argv: opened.setdefault("gradio", argv)
+    )
+    app_mod.main(["3_run_app.py", "--ui", "gradio"])
+    assert opened["gradio"] == ["3_run_app.py"]
