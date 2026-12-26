@@ -24,7 +24,6 @@ from src.engine.readiness import (
     print_readiness_screen,
 )
 from src.engine.session import WesalEngine
-from src.engine.word_tracker import _extract_model_estimator, _load_words_artifact
 from src.models.static_classifier import StaticSignClassifier
 from src.ui.opencv_renderer import (
     STAGE_LIVE,
@@ -46,11 +45,10 @@ def run_realtime(
     camera_index: int = 0,
     words_model_path: str = WORDS_MODEL_PATH,
     *,
+    mirror: bool | None = None,
     check_readiness_fn=None,
     print_readiness_fn=None,
     classifier_cls=None,
-    load_words_artifact_fn=None,
-    extract_model_estimator_fn=None,
     extractor_cls=None,
     tts_cls=None,
     stt_cls=None,
@@ -60,8 +58,7 @@ def run_realtime(
     check_fn = check_readiness_fn or check_system_readiness
     print_fn = print_readiness_fn or print_readiness_screen
     clf_cls = classifier_cls or StaticSignClassifier
-    words_loader = load_words_artifact_fn or _load_words_artifact
-    estimator_extractor = extract_model_estimator_fn or _extract_model_estimator
+    mirror = camera_index == 0 if mirror is None else mirror
     ext_cls = extractor_cls or HandExtractor
     tts_factory = tts_cls or ArabicTTS
     stt_factory = stt_cls or ArabicSTT
@@ -103,16 +100,6 @@ def run_realtime(
             print(f"[Action Required] جرّب إعادة التدريب عبر: {TRAIN_COMMAND}")
             return
 
-        words_estimator = None
-        try:
-            words_artifact = words_loader(words_model_path)
-            words_estimator = estimator_extractor(words_artifact)
-            if words_estimator is None:
-                print(f"[Info] وضع الكلمات غير نشط لعدم توفر ({words_model_path}).")
-        except Exception as exc:
-            print(f"[Warning] تعذر تحميل نموذج الكلمات ({words_model_path}): {exc}")
-            words_estimator = None
-
         try:
             extractor = ext_cls(static_mode=False)
         except Exception as error:
@@ -123,7 +110,6 @@ def run_realtime(
             model_path=model_path,
             words_model_path=words_model_path,
             clf=clf,
-            words_estimator=words_estimator,
             extractor=extractor,
             tts_cls=tts_factory,
             stt_cls=stt_factory,
@@ -144,6 +130,7 @@ def run_realtime(
                     continue
                 return
 
+            engine.word_tracker.set_fps(cap.get(cv2.CAP_PROP_FPS))
             _create_app_window(window_size_fn=win_size_fn)
             window_created = True
 
@@ -177,7 +164,8 @@ def run_realtime(
                     continue
 
                 failed_reads = 0
-                frame = cv2.flip(frame, 1)
+                if mirror:
+                    frame = cv2.flip(frame, 1)
 
                 snapshot = engine.process_frame(frame, active=started)
 
@@ -219,6 +207,14 @@ def run_realtime(
                 )
 
                 key = cv2.waitKey(1) & 0xFF
+                try:
+                    if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                        break
+                except cv2.error as error:
+                    # GTK can raise when the window was destroyed by X.
+                    if "NULL window" not in str(error):
+                        raise
+                    break
 
                 if not started:
                     if key == ord(" "):
