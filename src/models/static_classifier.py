@@ -34,9 +34,38 @@ JOINT_TRIPLETS = [
 FINGERTIPS = [4, 8, 12, 16, 20]
 TIP_PAIRS = list(combinations(FINGERTIPS, 2))  # 10 أزواج
 
+# 93 ميزة هي الافتراضي المتوافق مع letters_model.pkl المحفوظ،
+# و102 لو اتضافت اتجاهات الكف التسعة
+BASE_FEATURE_DIM = 93
+PALM_ORIENTATION_FEATURES = 9
+
+
+def _unit_rows(vectors: np.ndarray) -> np.ndarray:
+    """تطبيع كل صف لمتجه وحدة (بدون قسمة على صفر)."""
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True) + 1e-8
+    return vectors / norms
+
+
+def _palm_orientation_features(pts: np.ndarray) -> np.ndarray:
+    """9 ميزات لاتجاه الكف: على طول الأصابع، عرض الكف، وعمودي الكف."""
+    u_long = _unit_rows(pts[:, 9, :] - pts[:, 0, :])   # الرسغ -> مفصل الوسطى
+    u_lat = _unit_rows(pts[:, 5, :] - pts[:, 17, :])  # السبابة -> الخنصر
+    u_palm = _unit_rows(np.cross(u_long, u_lat))
+    return np.hstack([u_long, u_lat, u_palm])
+
 
 class HandFeatureEngineer(BaseEstimator, TransformerMixin):
-    """يحوّل 63 إحداثي مطبّع إلى 93 ميزة (خام + 15 زاوية مفاصل + 15 مسافة)."""
+    """يحوّل 63 إحداثي مطبّع إلى 93 ميزة (خام + 15 زاوية مفاصل + 15 مسافة).
+
+    مع ``include_palm_orientation=True`` بيضيف 9 ميزات لاتجاه الكف فتبقى 102.
+    """
+
+    # قيمة افتراضية على الكلاس عشان الموديلات المحفوظة قبل إضافة المعامل
+    # تفضل تشتغل زي ما هي
+    include_palm_orientation = False
+
+    def __init__(self, include_palm_orientation: bool = False):
+        self.include_palm_orientation = include_palm_orientation
 
     def fit(self, X, y=None):
         return self
@@ -69,7 +98,10 @@ class HandFeatureEngineer(BaseEstimator, TransformerMixin):
             for tip in FINGERTIPS
         ]
 
-        return np.hstack([X_arr, *angles, *tip_dists, *wrist_dists]).astype(np.float32)
+        features = [X_arr, *angles, *tip_dists, *wrist_dists]
+        if getattr(self, "include_palm_orientation", False):
+            features.append(_palm_orientation_features(pts))
+        return np.hstack(features).astype(np.float32)
 
 
 class _EncodedXGBClassifier(BaseEstimator, ClassifierMixin):
@@ -201,9 +233,18 @@ def augment_landmarks(
 
 
 class StaticSignClassifier:
-    def __init__(self, model_type: str = "svm", random_state: int = 42):
+    def __init__(
+        self,
+        model_type: str = "svm",
+        random_state: int = 42,
+        include_palm_orientation: bool = False,
+    ):
         self.model_type = model_type.lower()
         self.random_state = random_state
+        self.include_palm_orientation = include_palm_orientation
+        engineer = HandFeatureEngineer(
+            include_palm_orientation=include_palm_orientation
+        )
 
         if self.model_type == "svm":
             base_svc = SVC(
@@ -215,13 +256,13 @@ class StaticSignClassifier:
                 random_state=self.random_state,
             )
             self.model = Pipeline([
-                ("fe", HandFeatureEngineer()),
+                ("fe", engineer),
                 ("scaler", StandardScaler()),
                 ("classifier", CalibratedClassifierCV(base_svc, cv=2)),
             ])
         elif self.model_type == "rf":
             self.model = Pipeline([
-                ("fe", HandFeatureEngineer()),
+                ("fe", engineer),
                 ("scaler", StandardScaler()),
                 ("classifier", RandomForestClassifier(
                     n_estimators=250,
@@ -235,7 +276,7 @@ class StaticSignClassifier:
             if not _XGB_AVAILABLE:
                 raise ImportError("مكتبة xgboost غير مثبتة. ثبّتها عبر: pip install xgboost")
             self.model = Pipeline([
-                ("fe", HandFeatureEngineer()),
+                ("fe", engineer),
                 ("classifier", _EncodedXGBClassifier(
                     n_estimators=250,
                     max_depth=6,
@@ -320,6 +361,7 @@ class StaticSignClassifier:
         model_types: tuple[str, ...] = ("rf", "xgb"),
         copies: int = 1,
         random_state: int = 42,
+        include_palm_orientation: bool = False,
     ) -> tuple["StaticSignClassifier", dict]:
         """تدريب ومقارنة الموديلات على نفس تقسيمة البيانات الخالية من التسريب."""
         best_model = None
@@ -332,7 +374,11 @@ class StaticSignClassifier:
                 print("[Warning] تم تخطي XGBoost لأن مكتبة xgboost غير مثبتة.")
                 continue
 
-            clf = StaticSignClassifier(model_type=m_type, random_state=random_state)
+            clf = StaticSignClassifier(
+                model_type=m_type,
+                random_state=random_state,
+                include_palm_orientation=include_palm_orientation,
+            )
             clf.train(X_train, y_train, copies=copies)
             eval_summary = clf.evaluate_detailed(X_test, y_test)
             comparison[m_type] = eval_summary
