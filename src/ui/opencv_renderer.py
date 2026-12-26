@@ -334,6 +334,7 @@ def _draw_speech_card(
     top: int,
     bottom: int,
     scale: float,
+    mic_state: str = "",
 ) -> None:
     """بطاقة الكلام المسموع، مميزة بنيتها لا لونها فقط.
 
@@ -399,6 +400,24 @@ def _draw_speech_card(
         -1,
     )
 
+    # حالة الميكروفون على الشاشة، فالمستخدم ما يحتاجش يبص على الطرفية
+    if mic_state:
+        mic_label = f"MIC: {mic_state.upper()}"
+        mic_size = 0.34 * scale
+        mic_weight = max(1, px(1))
+        mic_color = COLOR_WARN if mic_state == "error" else COLOR_TEXT_DIM
+        mic_width = cv2.getTextSize(mic_label, font, mic_size, mic_weight)[0][0]
+        cv2.putText(
+            frame,
+            mic_label,
+            (max(x1 + px(10), text_right - mic_width), label_y),
+            font,
+            mic_size,
+            mic_color,
+            mic_weight,
+            cv2.LINE_AA,
+        )
+
     if not lines:
         placeholder = "--"
         placeholder_width = cv2.getTextSize(
@@ -453,6 +472,7 @@ def _draw_realtime_overlay(
     speaking: bool = False,
     frame_aspect: float = 0.0,
     speech_text: str = "",
+    mic_state: str = "",
 ) -> None:
     """يرسم لوحة الخدمة على يمين الإطار، ولا يلمس بكسلات الكاميرا إطلاقًا.
 
@@ -599,7 +619,14 @@ def _draw_realtime_overlay(
     # 5) كلام الشخص السامع — قناة تانية على الشاشة، بتعامل مختلف عن لغة الإشارة
     speech_top, speech_bottom = bands["speech"]
     _draw_speech_card(
-        frame, speech_text, content_left, content_right, speech_top, speech_bottom, scale
+        frame,
+        speech_text,
+        content_left,
+        content_right,
+        speech_top,
+        speech_bottom,
+        scale,
+        mic_state=mic_state,
     )
 
     # 6) دليل المفاتيح
@@ -655,6 +682,7 @@ def _render_overlay_preview(
     prediction: str = "baa",
     mode: str = "letters",
     speech_text: str = "",
+    mic_state: str = "idle",
 ) -> str:
     """يرسم شاشة من شاشات الخدمة على إطار اختباري (بدون كاميرا) ويحفظها PNG."""
     # إطار اختباري بنسبة 4:3، نفس نسبة معظم كاميرات اللابتوب
@@ -678,6 +706,7 @@ def _render_overlay_preview(
         mode=mode,
         speaking=speaking,
         speech_text=speech_text,
+        mic_state=mic_state,
     )
     cv2.imwrite(output_path, display)
     return output_path
